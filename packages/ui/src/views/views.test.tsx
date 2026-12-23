@@ -1,5 +1,6 @@
 import { calendarFromTick } from '@nepo/sim/engine';
-import { money } from '@nepo/sim/schema';
+import { SMOKE_SCENARIO, money } from '@nepo/sim/schema';
+import { accountingSystem } from '@nepo/sim/accounting';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { GameProvider } from '../sim/hooks.js';
@@ -11,6 +12,11 @@ import {
   matchesEventFilter,
   summarizeEvent,
 } from './eventFilter.js';
+import { Bank } from './Bank.js';
+import { Factories } from './Factories.js';
+import { Market } from './Market.js';
+import { Stores } from './Stores.js';
+import { buildFacility, buildStore } from '../sim/commands.js';
 import { Overview } from './Overview.js';
 import { Shell, viewFromHash } from './Shell.js';
 import { Statements } from './Statements.js';
@@ -21,7 +27,13 @@ import { filterEntries } from './Ledger.js';
 
 const noFrames = { request: () => 0, cancel: () => undefined };
 function store(): GameStore {
-  return new GameStore({ scheduler: noFrames, storage: createMemoryStorage(), seed: 1 });
+  return new GameStore({
+    scheduler: noFrames,
+    storage: createMemoryStorage(),
+    scenario: SMOKE_SCENARIO,
+    systems: [accountingSystem],
+    seed: 1,
+  });
 }
 
 describe('statement rows', () => {
@@ -159,5 +171,25 @@ describe('views render (server)', () => {
     expect(viewFromHash('#events')).toBe('events');
     expect(viewFromHash('#/nonsense')).toBe('overview');
     expect(viewFromHash('')).toBe('overview');
+  });
+});
+
+describe('operations views render (server)', () => {
+  it('Factories, Stores, Market, Bank and Overview render for a running vertical slice', () => {
+    const s = new GameStore({ scheduler: noFrames, storage: createMemoryStorage(), seed: 1 });
+    const player = playerCompanyId(s.getWorld().state);
+    if (player === null) throw new Error('no player');
+    s.dispatch(buildFacility(player, 'bread_plant' as never, 'harbour_bay' as never));
+    s.dispatch(buildStore(player, 'corner_store' as never, 'harbour_bay' as never));
+    s.stepMany(40);
+    const wrap = (el: React.ReactElement) =>
+      renderToStaticMarkup(<GameProvider store={s}>{el}</GameProvider>);
+    expect(wrap(<Factories />)).toContain('No recipe set');
+    expect(wrap(<Stores />)).toContain('Corner store #1');
+    expect(wrap(<Market />)).toContain('Sandwich loaf');
+    const bank = wrap(<Bank />);
+    expect(bank).toContain('Coastal Savings Bank');
+    expect(bank).toContain('Annual rate');
+    expect(wrap(<Overview />)).toContain('has no recipe');
   });
 });

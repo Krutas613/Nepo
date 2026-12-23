@@ -1,4 +1,4 @@
-import { useRef, type ReactElement } from 'react';
+import { useRef, useState, type ReactElement } from 'react';
 import { useElementSize } from './useElementSize.js';
 
 export interface ChartPoint {
@@ -12,6 +12,8 @@ export interface LineChartProps {
   formatY: (y: number) => string;
   formatX: (x: number) => string;
   'aria-label': string;
+  /** Dashed horizontal comparison line (e.g. a base price). */
+  baseline?: { y: number; label: string };
 }
 
 /** Round-number ticks spanning [min, max] (about `target` of them). */
@@ -28,14 +30,30 @@ export function niceTicks(min: number, max: number, target = 4): number[] {
 
 const M = { top: 8, right: 12, bottom: 22, left: 76 };
 
+/** The point whose x is closest to `x` (points are in ascending x). */
+function nearest(points: readonly ChartPoint[], x: number): ChartPoint | undefined {
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((points[mid]?.x ?? 0) < x) lo = mid + 1;
+    else hi = mid;
+  }
+  const a = points[lo - 1];
+  const b = points[lo];
+  return a !== undefined && b !== undefined && x - a.x < b.x - x ? a : b;
+}
+
 /** Minimal dependency-free SVG line chart: one series, grid, end labels. Theme via CSS vars. */
 export function LineChart({
   points,
   height = 180,
   formatY,
   formatX,
+  baseline,
   ...rest
 }: LineChartProps): ReactElement {
+  const [hover, setHover] = useState<number | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const { width } = useElementSize(box, { width: 600, height });
   const w = Math.max(200, width);
@@ -54,8 +72,12 @@ export function LineChart({
       if (p.y < minY) minY = p.y;
       if (p.y > maxY) maxY = p.y;
     }
-    const flat = maxY === minY;
+    const flat = maxY === minY && (baseline === undefined || baseline.y === minY);
     const flatValue = minY;
+    if (baseline !== undefined) {
+      minY = Math.min(minY, baseline.y);
+      maxY = Math.max(maxY, baseline.y);
+    }
     if (flat) {
       // A constant series: centre it in a window of +-5% and label just its value.
       const half = Math.max(1, Math.abs(minY) * 0.05);
@@ -102,10 +124,63 @@ export function LineChart({
         <text className="chart-label" x={w - M.right} y={height - 6} textAnchor="end">
           {formatX(maxX)}
         </text>
+        {baseline !== undefined && (
+          <g>
+            <line
+              className="chart-baseline"
+              x1={M.left}
+              x2={w - M.right}
+              y1={sy(baseline.y)}
+              y2={sy(baseline.y)}
+            />
+            <text className="chart-label" x={w - M.right} y={sy(baseline.y) - 4} textAnchor="end">
+              {baseline.label}
+            </text>
+          </g>
+        )}
         <path className="chart-line" d={path.join('')} />
         {last !== undefined && (
           <circle className="chart-dot" cx={sx(last.x)} cy={sy(last.y)} r={3} />
         )}
+        {(() => {
+          const p = hover === null ? undefined : nearest(points, minX + hover * (maxX - minX));
+          if (p === undefined) return null;
+          const left = sx(p.x) > M.left + innerW / 2;
+          return (
+            <g pointerEvents="none">
+              <line
+                className="chart-cursor"
+                x1={sx(p.x)}
+                x2={sx(p.x)}
+                y1={M.top}
+                y2={M.top + innerH}
+              />
+              <circle className="chart-dot" cx={sx(p.x)} cy={sy(p.y)} r={4} />
+              <text
+                className="chart-tip"
+                x={sx(p.x) + (left ? -8 : 8)}
+                y={M.top + 10}
+                textAnchor={left ? 'end' : 'start'}
+              >
+                {`${formatY(p.y)}  ${formatX(p.x)}`}
+              </text>
+            </g>
+          );
+        })()}
+        <rect
+          x={M.left}
+          y={M.top}
+          width={innerW}
+          height={innerH}
+          fill="transparent"
+          onPointerMove={(e) => {
+            const box = e.currentTarget.getBoundingClientRect();
+            setHover((e.clientX - box.left) / Math.max(1, box.width));
+          }}
+          onPointerLeave={() => {
+            setHover(null);
+          }}
+        />
       </>
     );
   }

@@ -4,7 +4,11 @@ import { formatDate } from '../format/index.js';
 import { useGameStore, useSelector } from '../sim/hooks.js';
 import { useCalendar, usePlayerCash, usePlayerName } from '../sim/queries-hooks.js';
 import { downloadText } from '../util/download.js';
+import { Bank } from './Bank.js';
 import { Events } from './Events.js';
+import { Factories } from './Factories.js';
+import { Market } from './Market.js';
+import { Stores } from './Stores.js';
 import { Ledger } from './Ledger.js';
 import { NewGameDialog } from './NewGameDialog.js';
 import { Overview } from './Overview.js';
@@ -12,33 +16,31 @@ import { SaveLoadDialog } from './SaveLoadDialog.js';
 import { Statements } from './Statements.js';
 import { TimeControls } from './TimeControls.js';
 
-export type ViewId = 'overview' | 'statements' | 'ledger' | 'events';
+export type ViewId =
+  'overview' | 'statements' | 'ledger' | 'factories' | 'stores' | 'market' | 'bank' | 'events';
 
-const NAV: { group: string; items: { id: string; label: string; view?: ViewId }[] }[] = [
+const NAV: { group: string; items: { view: ViewId; label: string }[] }[] = [
+  { group: 'Empire', items: [{ view: 'overview', label: 'Overview' }] },
   {
-    group: 'Empire',
-    items: [{ id: 'overview', label: 'Overview', view: 'overview' }],
+    group: 'Operations',
+    items: [
+      { view: 'factories', label: 'Factories' },
+      { view: 'stores', label: 'Stores' },
+      { view: 'market', label: 'Market' },
+    ],
   },
   {
     group: 'Finance',
     items: [
-      { id: 'statements', label: 'Statements', view: 'statements' },
-      { id: 'ledger', label: 'Ledger', view: 'ledger' },
+      { view: 'bank', label: 'Bank' },
+      { view: 'statements', label: 'Statements' },
+      { view: 'ledger', label: 'Ledger' },
     ],
   },
-  {
-    group: 'Operations',
-    items: [
-      { id: 'factories', label: 'Factories' },
-      { id: 'stores', label: 'Stores' },
-      { id: 'market', label: 'Market' },
-      { id: 'bank', label: 'Bank' },
-    ],
-  },
-  { group: 'System', items: [{ id: 'events', label: 'Event log', view: 'events' }] },
+  { group: 'System', items: [{ view: 'events', label: 'Event log' }] },
 ];
 
-export const VIEW_IDS: readonly ViewId[] = ['overview', 'statements', 'ledger', 'events'];
+export const VIEW_IDS: readonly ViewId[] = NAV.flatMap((g) => g.items.map((i) => i.view));
 
 export function viewFromHash(hash: string): ViewId {
   const id = hash.replace(/^#\/?/, '');
@@ -49,6 +51,10 @@ const TITLES: Record<ViewId, string> = {
   overview: 'Overview',
   statements: 'Financial statements',
   ledger: 'Ledger',
+  factories: 'Factories',
+  stores: 'Stores',
+  market: 'Market',
+  bank: 'Bank',
   events: 'Event log',
 };
 
@@ -60,6 +66,14 @@ function ViewBody({ view }: { view: ViewId }): ReactElement {
       return <Statements />;
     case 'ledger':
       return <Ledger />;
+    case 'factories':
+      return <Factories />;
+    case 'stores':
+      return <Stores />;
+    case 'market':
+      return <Market />;
+    case 'bank':
+      return <Bank />;
     case 'events':
       return <Events />;
   }
@@ -171,30 +185,30 @@ export function Shell(): ReactElement {
     window.location.hash = `/${id}`;
   };
 
+  const rejected = useSelector((v) => v.rejections.length);
+
   const nav: ReactNode = NAV.map((g) => (
     <div key={g.group} className="nav-group">
       <div className="nav-heading">{g.group}</div>
-      {g.items.map((item) =>
-        item.view === undefined ? (
-          <span key={item.id} className="nav-item disabled" aria-disabled="true">
-            {item.label}
-            <span className="nav-soon">soon</span>
-          </span>
-        ) : (
-          <a
-            key={item.id}
-            href={`#/${item.view}`}
-            className={item.view === view ? 'nav-item is-active' : 'nav-item'}
-            aria-current={item.view === view ? 'page' : undefined}
-            onClick={(e) => {
-              e.preventDefault();
-              if (item.view !== undefined) navTo(item.view);
-            }}
-          >
-            {item.label}
-          </a>
-        ),
-      )}
+      {g.items.map((item) => (
+        <a
+          key={item.view}
+          href={`#/${item.view}`}
+          className={item.view === view ? 'nav-item is-active' : 'nav-item'}
+          aria-current={item.view === view ? 'page' : undefined}
+          onClick={(e) => {
+            e.preventDefault();
+            navTo(item.view);
+          }}
+        >
+          {item.label}
+          {item.view === 'events' && rejected > 0 && (
+            <span className="nav-badge" title={`${String(rejected)} rejected commands`}>
+              {rejected}
+            </span>
+          )}
+        </a>
+      ))}
     </div>
   ));
 

@@ -1,6 +1,7 @@
 import { calendarFromTick, hashState, type World } from '@nepo/sim/engine';
 import type { System } from '@nepo/sim/engine';
 import { accountingSystem } from '@nepo/sim/accounting';
+import { SMOKE_SCENARIO } from '@nepo/sim/schema';
 import { describe, expect, it } from 'vitest';
 import type { FrameScheduler } from './clock.js';
 import { createSelectorReader } from './hooks.js';
@@ -19,7 +20,13 @@ import { latestReport, liveReport } from './queries.js';
 const noFrames: FrameScheduler = { request: () => 0, cancel: () => undefined };
 
 function makeStore(seed = 7): GameStore {
-  return new GameStore({ scheduler: noFrames, storage: createMemoryStorage(), seed });
+  return new GameStore({
+    scheduler: noFrames,
+    storage: createMemoryStorage(),
+    scenario: SMOKE_SCENARIO,
+    systems: [accountingSystem],
+    seed,
+  });
 }
 
 function playerId(store: GameStore) {
@@ -48,7 +55,7 @@ describe('newGame + stepping', () => {
     store.stepMany(45);
     const hashA = store.stateHash();
     const firstGame = store.getView().gameId;
-    store.newGame(3);
+    store.newGame({ seed: 3 });
     expect(store.getView().gameId).toBe(firstGame + 1);
     expect(store.getView().tick).toBe(0);
     store.stepMany(45);

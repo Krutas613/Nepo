@@ -10,3 +10,4 @@ export { Select, type SelectOption, type SelectProps } from './Select.js';
 export { Stat, type StatProps, type Tone } from './Stat.js';
 export { Tabs, type TabDef, type TabsProps } from './Tabs.js';
 export { computeWindow, type WindowInput, type WindowRange } from './virtual.js';
+export { SelectField, TextField, type TextFieldProps } from './Field.js';

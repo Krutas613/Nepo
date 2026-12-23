@@ -1,13 +1,9 @@
-/**
- * The ONE place the UI decides which systems and scenario a game is built from.
- * Pass 2 swaps these for `DEFAULT_SYSTEMS` and the content-backed `vertical_slice` scenario.
- */
-import { accountingSystem } from '@nepo/sim/accounting';
-import type { AnySystem } from '@nepo/sim/engine';
-import { SMOKE_SCENARIO, type Scenario } from '@nepo/sim/schema';
+/** The ONE place the UI decides which systems and default scenario a game is built from. */
+import { DEFAULT_SYSTEMS, type AnySystem } from '@nepo/sim';
+import type { ScenarioId } from './content.js';
 
-export const SYSTEMS: readonly AnySystem[] = [accountingSystem];
+export const SYSTEMS: readonly AnySystem[] = DEFAULT_SYSTEMS;
 
-export const DEFAULT_SCENARIO: Scenario = SMOKE_SCENARIO;
+export const DEFAULT_SCENARIO_ID: ScenarioId = 'vertical_slice';
 
 export const DEFAULT_SEED = 1;

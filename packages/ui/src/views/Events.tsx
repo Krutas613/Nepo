@@ -26,6 +26,7 @@ export function Events(): ReactElement {
   const events = useSelector((v) => v.events);
   const tick = useSelector((v) => v.tick);
   const epoch = useSelector((v) => v.world.state.epochYear);
+  const world = useSelector((v) => v.world);
 
   const typeOptions = useMemo(
     () => eventFilterOptions([...EVENT_TYPES, ...events.map((e) => e.type)]),
@@ -54,21 +55,27 @@ export function Events(): ReactElement {
         align: 'right',
         render: (e) => <span className="num">{e.tick}</span>,
       },
-      { key: 'source', header: 'Source', width: '110px', render: (e) => e.source },
+      { key: 'source', header: 'Source', width: '130px', render: (e) => e.source },
       {
         key: 'type',
         header: 'Type',
-        width: '170px',
+        width: '210px',
         render: (e) => <span className="num">{e.type}</span>,
       },
       {
         key: 'summary',
         header: 'Detail',
-        width: 'minmax(260px, 1fr)',
-        render: (e) => summarizeEvent(e),
+        width: 'minmax(360px, 1fr)',
+        render: (e) => {
+          const text = summarizeEvent(e, {
+            content: world.scenario.content,
+            state: world.state,
+          });
+          return <span title={text}>{text}</span>;
+        },
       },
     ],
-    [epoch],
+    [epoch, world],
   );
 
   return (

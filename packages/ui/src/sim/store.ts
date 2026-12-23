@@ -25,13 +25,17 @@ import {
   type Event,
 } from '@nepo/sim/schema';
 import type { AnySystem } from '@nepo/sim/engine';
+import type { Scenario } from '@nepo/sim/schema';
+import { loadScenario, type ScenarioId } from './content.js';
+import { EventLog } from './eventLog.js';
 import { browserScheduler, GameClock, type ClockState, type FrameScheduler } from './clock.js';
 import { createLocalStorage, readSave, serializeWorld, type SaveStorage } from './saves.js';
 import { cashOf, playerCompanyId } from './selectors.js';
 import { SeriesBuffer, type SeriesPoint } from './series.js';
-import { DEFAULT_SCENARIO, DEFAULT_SEED, SYSTEMS } from './systems.js';
+import { DEFAULT_SCENARIO_ID, DEFAULT_SEED, SYSTEMS } from './systems.js';
 
-export const EVENT_BUFFER_CAP = 10_000;
+export { EVENT_BUFFER_CAP } from './eventLog.js';
+
 export const REJECTION_CAP = 100;
 export const SERIES_CAP = 5_000;
 /** The "last good" snapshot is refreshed at most this often (ticks). */
@@ -61,7 +65,7 @@ export interface GameView {
   readonly gameId: number;
   readonly tick: number;
   readonly seed: number;
-  /** Newest last; capped at `EVENT_BUFFER_CAP`. Includes the init events. */
+  /** Newest last; two capped rings (see `eventLog.ts`). Includes the init events. */
   readonly events: readonly Event[];
   /** Newest last; capped at `REJECTION_CAP`. */
   readonly rejections: readonly Rejection[];
@@ -83,11 +87,20 @@ export interface GameStoreOptions {
   storage?: SaveStorage | null;
   systems?: readonly AnySystem[];
   seed?: number;
+  /** Overrides the default scenario (tests). */
+  scenario?: Scenario;
   /** Start from an existing world instead of `createWorld` (tests, load-on-start). */
   world?: World;
 }
 
 type Listener = () => void;
+
+export function marketPriceKey(marketId: string, productId: string): string {
+  return `market:${marketId}:${productId}`;
+}
+export function commodityPriceKey(productId: string): string {
+  return `commodity:${productId}`;
+}
 
 function describeError(error: unknown): { code: string; message: string } {
   if (error instanceof NepoError) return { code: error.code, message: error.message };
@@ -102,7 +115,10 @@ export class GameStore {
   private readonly listeners = new Set<Listener>();
   private readonly cash = new SeriesBuffer(SERIES_CAP);
   private world: World;
-  private events: Event[] = [];
+  private scenario: Scenario;
+  private readonly log = new EventLog();
+  /** Daily price history by `priceKey`; buffered by the UI, never part of sim state. */
+  private readonly prices = new Map<string, SeriesBuffer>();
   private rejections: Rejection[] = [];
   private poisoned: PoisonInfo | null = null;
   private lastGood: string | null = null;
@@ -118,11 +134,13 @@ export class GameStore {
   constructor(options: GameStoreOptions = {}) {
     this.systems = options.systems ?? SYSTEMS;
     this.storage = options.storage === undefined ? createLocalStorage() : options.storage;
+    this.scenario =
+      options.world?.scenario ?? options.scenario ?? loadScenario(DEFAULT_SCENARIO_ID);
     this.world =
       options.world ??
       createWorld({
         seed: options.seed ?? DEFAULT_SEED,
-        scenario: DEFAULT_SCENARIO,
+        scenario: this.scenario,
         systems: this.systems,
       });
     this.clock = new GameClock({
@@ -200,9 +218,12 @@ export class GameStore {
 
   // ---- game lifecycle ---------------------------------------------------------------------
 
-  newGame(seed: number): void {
+  /** Starts a fresh world. Without `scenarioId` the current scenario is reused. */
+  newGame(options: { seed: number; scenarioId?: ScenarioId }): void {
     this.clock.pause();
-    this.world = createWorld({ seed, scenario: DEFAULT_SCENARIO, systems: this.systems });
+    const { seed, scenarioId } = options;
+    if (scenarioId !== undefined) this.scenario = loadScenario(scenarioId);
+    this.world = createWorld({ seed, scenario: this.scenario, systems: this.systems });
     this.gameId += 1;
     this.poisoned = null;
     this.resetBuffers();
@@ -234,6 +255,7 @@ export class GameStore {
     }
     this.clock.pause();
     this.world = next;
+    this.scenario = next.scenario;
     this.gameId += 1;
     this.poisoned = null;
     this.resetBuffers();
@@ -257,6 +279,11 @@ export class GameStore {
     return hashState(this.world.state);
   }
 
+  /** Price history recorded since this world started (or was loaded). */
+  priceHistory(key: string): readonly SeriesPoint[] {
+    return this.prices.get(key)?.snapshot() ?? [];
+  }
+
   getWorld(): World {
     return this.world;
   }
@@ -271,7 +298,7 @@ export class GameStore {
   private stepWorld(): void {
     const result = step(this.world);
     for (const event of result.events) {
-      this.events.push(event);
+      this.log.push(event);
       if (event.type === 'command.rejected') {
         this.rejections.push({ tick: event.tick, ...event.payload });
       }
@@ -288,10 +315,29 @@ export class GameStore {
       this.cash.push(state.tick, cash);
       this.cashDirty = true;
     }
+    for (const market of Object.values(state.economy.markets)) {
+      for (const [productId, pm] of Object.entries(market.products)) {
+        this.pushPrice(marketPriceKey(market.id, productId), state.tick, pm.referencePrice);
+      }
+    }
+    for (const [productId, commodity] of Object.entries(state.economy.commodities)) {
+      this.pushPrice(commodityPriceKey(productId), state.tick, commodity.unitPrice);
+    }
+  }
+
+  private pushPrice(key: string, tick: number, value: number): void {
+    let series = this.prices.get(key);
+    if (series === undefined) {
+      series = new SeriesBuffer(SERIES_CAP);
+      this.prices.set(key, series);
+    }
+    series.push(tick, value);
   }
 
   private resetBuffers(): void {
-    this.events = [...this.world.lastEvents];
+    this.log.clear();
+    for (const event of this.world.lastEvents) this.log.push(event);
+    this.prices.clear();
     this.rejections = [];
     this.cash.clear();
     this.lastGood = null;
@@ -313,10 +359,6 @@ export class GameStore {
   }
 
   private trimBuffers(): void {
-    if (this.events.length > EVENT_BUFFER_CAP * 1.25) {
-      this.events = this.events.slice(this.events.length - EVENT_BUFFER_CAP);
-      this.eventsDirty = true;
-    }
     if (this.rejections.length > REJECTION_CAP) {
       this.rejections = this.rejections.slice(this.rejections.length - REJECTION_CAP);
     }
@@ -332,10 +374,7 @@ export class GameStore {
 
   private buildView(): GameView {
     if (this.eventsDirty) {
-      this.eventsCopy =
-        this.events.length > EVENT_BUFFER_CAP
-          ? this.events.slice(this.events.length - EVENT_BUFFER_CAP)
-          : this.events.slice();
+      this.eventsCopy = this.log.snapshot();
       this.eventsDirty = false;
     }
     if (this.cashDirty) {

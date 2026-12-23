@@ -1,16 +1,19 @@
 import { useState, type ReactElement } from 'react';
-import { Button, Dialog } from '../components/index.js';
-import { parseSeedText } from '../format/index.js';
+import { Button, Dialog, Select } from '../components/index.js';
+import { formatMoney, parseSeedText } from '../format/index.js';
+import { SCENARIOS, type ScenarioId } from '../sim/content.js';
 import { useGameStore } from '../sim/hooks.js';
-import { DEFAULT_SEED } from '../sim/systems.js';
+import { DEFAULT_SCENARIO_ID, DEFAULT_SEED } from '../sim/systems.js';
 
 export function NewGameDialog(props: { open: boolean; onClose: () => void }): ReactElement {
   const store = useGameStore();
   const [text, setText] = useState(String(DEFAULT_SEED));
+  const [scenarioId, setScenarioId] = useState<ScenarioId>(DEFAULT_SCENARIO_ID);
+  const scenario = SCENARIOS.find((s) => s.id === scenarioId);
   const seed = parseSeedText(text);
   const start = (): void => {
     if (seed === null) return;
-    store.newGame(seed);
+    store.newGame({ seed, scenarioId });
     props.onClose();
   };
   return (
@@ -22,6 +25,20 @@ export function NewGameDialog(props: { open: boolean; onClose: () => void }): Re
           start();
         }}
       >
+        <label className="form-label" htmlFor="new-scenario">
+          Scenario
+        </label>
+        <Select
+          id="new-scenario"
+          value={scenarioId}
+          options={SCENARIOS.map((s) => ({ value: s.id, label: s.name }))}
+          onChange={setScenarioId}
+        />
+        {scenario !== undefined && (
+          <p className="form-status muted">
+            {scenario.blurb} Starting cash {formatMoney(scenario.startingCash)}.
+          </p>
+        )}
         <label className="form-label" htmlFor="new-seed">
           Seed
         </label>
