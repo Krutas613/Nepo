@@ -15,16 +15,16 @@ consolidation, retention).
 
 ## 2. Chart additions
 
-| Code | Name                              | Type    | `ACCOUNTS.`            | Cash-flow section | Used by                         |
-| ---- | --------------------------------- | ------- | ---------------------- | ----------------- | ------------------------------- |
-| 1215 | Inventory - Warehoused            | asset   | INVENTORY_WAREHOUSE    | operating         | logistics (M2)                  |
-| 6400 | Research and Development          | expense | RESEARCH               | -                 | manufacturing (M2)              |
-| 6500 | Logistics Expense                 | expense | LOGISTICS              | -                 | logistics (M2)                  |
-| 7200 | Dividend Income                   | expense | DIVIDEND_INCOME        | -                 | finance (M3, non-group holdings) |
-| 7210 | Intercompany Dividend Income      | expense | INTERCO_DIVIDEND_INCOME | -                | accounting (M2), finance (M3)   |
-| 7300 | Other Income                      | expense | OTHER_INCOME           | -                 | logistics penalties (M2), debt forgiveness (M3) |
-| 1850 | Goodwill (reporting only)         | asset   | GOODWILL               | investing         | M3: never posted; consolidated reports show goodwill under this code |
-| 3200 | Share Buybacks (contra equity)    | equity  | BUYBACKS               | financing         | finance (M3)                    |
+| Code | Name                           | Type    | `ACCOUNTS.`             | Cash-flow section | Used by                                                              |
+| ---- | ------------------------------ | ------- | ----------------------- | ----------------- | -------------------------------------------------------------------- |
+| 1215 | Inventory - Warehoused         | asset   | INVENTORY_WAREHOUSE     | operating         | logistics (M2)                                                       |
+| 6400 | Research and Development       | expense | RESEARCH                | -                 | manufacturing (M2)                                                   |
+| 6500 | Logistics Expense              | expense | LOGISTICS               | -                 | logistics (M2)                                                       |
+| 7200 | Dividend Income                | expense | DIVIDEND_INCOME         | -                 | finance (M3, non-group holdings)                                     |
+| 7210 | Intercompany Dividend Income   | expense | INTERCO_DIVIDEND_INCOME | -                 | accounting (M2), finance (M3)                                        |
+| 7300 | Other Income                   | expense | OTHER_INCOME            | -                 | logistics penalties (M2), debt forgiveness (M3)                      |
+| 1850 | Goodwill (reporting only)      | asset   | GOODWILL                | investing         | M3: never posted; consolidated reports show goodwill under this code |
+| 3200 | Share Buybacks (contra equity) | equity  | BUYBACKS                | financing         | finance (M3)                                                         |
 
 7200 to 7300 are credit-balance accounts inside the `70xx..75xx` other-income range, like 7100.
 The first six are added to `STANDARD_CHART` and to existing ledgers by the v2 to v3 migration; 1850
@@ -39,7 +39,13 @@ row. This is the standing rule for chart additions.
 ```ts
 // engine/core.ts, registered by the built-in core system
 type CompanyStatus = 'active' | 'dissolved';
-interface CreateCompanyInput { name: string; controller: CompanyController; parentId: CompanyId | null; homeCity: CityId | null; aiProfileId?: AiProfileId }
+interface CreateCompanyInput {
+  name: string;
+  controller: CompanyController;
+  parentId: CompanyId | null;
+  homeCity: CityId | null;
+  aiProfileId?: AiProfileId;
+}
 interface CompanyApi {
   create(input: CreateCompanyInput): DeepReadonly<Company>; // issues co_, foundedTick = tick, status 'active', scenarioIndex null; emits company.founded
   setParent(companyId: CompanyId, parentId: CompanyId | null): void; // InvariantError on a cycle
@@ -58,10 +64,18 @@ issuer is not `active` with `issuer_inactive`. `company.rename` is unchanged.
 ### 3.2 State
 
 ```ts
-interface TaxLossLayer { year: number; amount: Money } // amount > 0
-interface TaxState { regionId: RegionId | null; provisionedYtd: Money; lossLayers: TaxLossLayer[] } // layers ascending by year
+interface TaxLossLayer {
+  year: number;
+  amount: Money;
+} // amount > 0
+interface TaxState {
+  regionId: RegionId | null;
+  provisionedYtd: Money;
+  lossLayers: TaxLossLayer[];
+} // layers ascending by year
 interface EntityLedger {
   /* M1 fields */
+  journalOpening: Record<AccountCode, Money>; // net effect of this entity's pruned entries (section 9); sparse
   ownershipBps: number; //      share of this entity held by parentId, 1..10000; 10000 for a root
   investmentCost: Money; //     what the parent carries in 1800 for this entity; 0 for a root
   acquisitionEquity: Money; //  this entity's equity when it joined the group, plus later capital injections
@@ -70,9 +84,15 @@ interface EntityLedger {
 }
 interface ConsolidatedReport extends PeriodReport {
   members: CompanyId[]; //            root first
-  goodwill: Money; nonControllingInterest: Money; netIncomeToParent: Money; intercompanyRevenue: Money;
+  goodwill: Money;
+  nonControllingInterest: Money;
+  netIncomeToParent: Money;
+  intercompanyRevenue: Money;
 }
-interface GroupLedger { rootId: CompanyId; reports: ConsolidatedReport[] }
+interface GroupLedger {
+  rootId: CompanyId;
+  reports: ConsolidatedReport[];
+}
 interface AccountingState {
   entities: Record<CompanyId, EntityLedger>;
   journal: JournalEntry[];
@@ -86,12 +106,22 @@ interface AccountingState {
 Content (`data/accounting/`):
 
 ```ts
-interface TaxRule { rate: number /* [0, 0.6] */; lossCarryforwardYears: number | null /* int >= 0; null = unlimited */ }
-interface RetentionPolicy { journalDays: number /* >= 7 */; monthReports: number /* >= 13 */; quarterReports: number /* >= 8 */; yearReports: number /* >= 5 */ }
+interface TaxRule {
+  rate: number /* [0, 0.6] */;
+  lossCarryforwardYears: number | null; /* int >= 0; null = unlimited */
+}
+interface RetentionPolicy {
+  flowDays: number /* >= 1 */;
+  discreteDays: number /* >= flowDays */;
+  monthReports: number /* >= 13 */;
+  quarterReports: number /* >= 8 */;
+  yearReports: number; /* >= 5 */
+}
 interface AccountingContent {
-  tax: Record<RegionId, TaxRule>; defaultTax: TaxRule;
+  tax: Record<RegionId, TaxRule>;
+  defaultTax: TaxRule;
   taxPaymentDay: number; //            1..30, day of the month after each quarter end
-  retention: RetentionPolicy; //       defaults 30 / 13 / 8 / 20
+  retention: RetentionPolicy; //       defaults 3 / 360 / 13 / 8 / 20
   maxTransferMarkupBps: number; //     default 3000
   maxGroupSize: number; //             default 16 entities per group
 }
@@ -102,11 +132,11 @@ positional matching); `tax.regionId` is the region of `company.homeCity` or `nul
 
 ### 3.3 Commands (phase `apply`; accounting is the handler)
 
-| Type                         | Payload                                                                  | Rejections (in order; `{params}`)                                                                                                                                                                                                                             | Effect / event                                                                                                                                                                                                         |
-| ---------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `company.create_subsidiary`  | `{ companyId, name, capital, homeCity }`                                 | `not_owner`, `invalid_name`, `unknown_city`, `invalid_capital` (< 1), `group_too_large {max}`, `insufficient_cash {capital, cash}`                                                                                                                            | `companies.create` (parent's controller); `openEntity`; parent `subsidiaryInvestment(capital)` Dr 1800 / Cr 1000; subsidiary `openingCapital(capital)`; `investmentCost = acquisitionEquity = capital`; `company.subsidiary_created` |
-| `company.transfer_cash`      | `{ fromId, toId, amount, kind: 'equity' \| 'loan' \| 'loan_repayment' \| 'dividend' }` | `not_owner` (issuer !== `fromId`), `unknown_company`, `not_same_group`, `invalid_amount` (< 1), `wrong_direction {kind}`, `minority_holders` (dividend with `ownershipBps < 10000`: use M3 `equity.declare_dividend`), `exceeds_loan_balance {balance}`, `insufficient_retained_earnings {distributable}`, `insufficient_cash {amount, cash}` | below; `company.cash_transferred { fromId, toId, amount, kind }`                                                                                                                                                       |
-| `company.set_transfer_markup` | `{ companyId, markupBps }`                                              | `not_owner`, `invalid_markup {max}`                                                                                                                                                                                                                           | set `transferMarkupBps`; `company.transfer_markup_set`                                                                                                                                                                 |
+| Type                          | Payload                                                                                | Rejections (in order; `{params}`)                                                                                                                                                                                                                                                                                                             | Effect / event                                                                                                                                                                                                                       |
+| ----------------------------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `company.create_subsidiary`   | `{ companyId, name, capital, homeCity }`                                               | `not_owner`, `invalid_name`, `unknown_city`, `invalid_capital` (< 1), `group_too_large {max}`, `insufficient_cash {capital, cash}`                                                                                                                                                                                                            | `companies.create` (parent's controller); `openEntity`; parent `subsidiaryInvestment(capital)` Dr 1800 / Cr 1000; subsidiary `openingCapital(capital)`; `investmentCost = acquisitionEquity = capital`; `company.subsidiary_created` |
+| `company.transfer_cash`       | `{ fromId, toId, amount, kind: 'equity' \| 'loan' \| 'loan_repayment' \| 'dividend' }` | `not_owner` (issuer !== `fromId`), `unknown_company`, `not_same_group`, `invalid_amount` (< 1), `wrong_direction {kind}`, `minority_holders` (dividend with `ownershipBps < 10000`: use M3 `equity.declare_dividend`), `exceeds_loan_balance {balance}`, `insufficient_retained_earnings {distributable}`, `insufficient_cash {amount, cash}` | below; `company.cash_transferred { fromId, toId, amount, kind }`                                                                                                                                                                     |
+| `company.set_transfer_markup` | `{ companyId, markupBps }`                                                             | `not_owner`, `invalid_markup {max}`                                                                                                                                                                                                                                                                                                           | set `transferMarkupBps`; `company.transfer_markup_set`                                                                                                                                                                               |
 
 `company.transfer_cash` by kind (both entries posted together; all discretionary):
 
@@ -129,7 +159,10 @@ Dr 2200 / Cr 1000 (non-discretionary: it may overdraw, and finance sees it the s
 ```ts
 function emptyLot(): InventoryLot; // { quantity 0, value 0, received 0, issued 0, qualityPoints 0 }
 function receiveLot(lot: InventoryLot, quantity: number, cost: Money, qualityPoints: number): void; // InvariantError('lot.bad_receipt')
-function issueCostOf(lot: Readonly<InventoryLot>, quantity: number): { cost: Money; qualityPoints: number }; // no mutation
+function issueCostOf(
+  lot: Readonly<InventoryLot>,
+  quantity: number,
+): { cost: Money; qualityPoints: number }; // no mutation
 function issueLot(lot: InventoryLot, quantity: number): { cost: Money; qualityPoints: number }; // InvariantError('lot.overissue')
 function lotAverageQuality(lot: Readonly<InventoryLot>): number; // qualityPoints / quantity, 50 when empty
 function lotInvariantErrors(lot: Readonly<InventoryLot>): string[];
@@ -146,25 +179,25 @@ cost or points without units.
 All return `JournalEntryInput`. **Flow** builders set `coalesce: true` (section 6); **discrete**
 ones do not.
 
-| Builder (flow)                                   | Lines                                                         |
-| ------------------------------------------------ | ------------------------------------------------------------- |
-| `inventoryMove(from, to, amount)`                | Dr `to` / Cr `from` (any two inventory accounts, COGS or 5900) |
-| `goodsRevenue(account, amount)`                  | Dr 1000 / Cr `account` (4000 or 4900)                         |
-| `transitPurchase(amount)`, `freight(amount)`     | Dr 1220 / Cr 1000                                             |
-| `logisticsExpense(amount)`                       | Dr 6500 / Cr 1000                                             |
-| `researchSpend(amount)`, `marketingSpend(amount)` | Dr 6400 or 6300 / Cr 1000                                    |
-| `penaltyPaid(amount)`, `penaltyReceived(amount)` | Dr 6900 / Cr 1000; Dr 1000 / Cr 7300                          |
-| `inventoryLiquidation(account, value, proceeds)` | Dr 1000 `proceeds`, Dr 6900 `value − proceeds` / Cr `account` `value` (zero legs omitted) |
-| every M1 flow builder                            | `cashSale`, `retailSale`, `cashPurchase`, `inventoryPurchase`, `productionStart`, `productionComplete`, `internalTransfer`, `inventoryWriteOff`, `depreciation`, `interestAccrual`, `interestIncome`, `payroll` |
+| Builder (flow)                                    | Lines                                                                                                                                                                                                           |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `inventoryMove(from, to, amount)`                 | Dr `to` / Cr `from` (any two inventory accounts, COGS or 5900)                                                                                                                                                  |
+| `goodsRevenue(account, amount)`                   | Dr 1000 / Cr `account` (4000 or 4900)                                                                                                                                                                           |
+| `transitPurchase(amount)`, `freight(amount)`      | Dr 1220 / Cr 1000                                                                                                                                                                                               |
+| `logisticsExpense(amount)`                        | Dr 6500 / Cr 1000                                                                                                                                                                                               |
+| `researchSpend(amount)`, `marketingSpend(amount)` | Dr 6400 or 6300 / Cr 1000                                                                                                                                                                                       |
+| `penaltyPaid(amount)`, `penaltyReceived(amount)`  | Dr 6900 / Cr 1000; Dr 1000 / Cr 7300                                                                                                                                                                            |
+| `inventoryLiquidation(account, value, proceeds)`  | Dr 1000 `proceeds`, Dr 6900 `value − proceeds` / Cr `account` `value` (zero legs omitted)                                                                                                                       |
+| every M1 flow builder                             | `cashSale`, `retailSale`, `cashPurchase`, `inventoryPurchase`, `productionStart`, `productionComplete`, `internalTransfer`, `inventoryWriteOff`, `depreciation`, `interestAccrual`, `interestIncome`, `payroll` |
 
-| Builder (discrete)                               | Lines                                                         |
-| ------------------------------------------------ | ------------------------------------------------------------- |
-| `assetDisposal(cost, accumulated, proceeds)`     | Dr 1000 `proceeds`, Dr 1590 `accumulated`, Dr 7500 loss (or Cr 7500 gain) / Cr 1500 `cost` |
-| `subsidiaryInvestment(amount)`                   | Dr 1800 / Cr 1000                                             |
-| `intercompanyLoan(amount, side)`, `intercompanyRepayment(amount, side)` | section 3.3                            |
-| `dividendPaid(amount)`, `dividendReceived(amount, account)` | Dr 3100 / Cr 1000; Dr 1000 / Cr 7200 or 7210       |
-| `taxProvision(amount)`, `taxProvisionReversal(amount)`, `taxPayment(amount)`, `taxRefund(amount)` | section 7 |
-| M1 discrete builders                             | `openingCapital`, `capex`, `loanDrawdown`, `loanRepayment`, `closingEntry` |
+| Builder (discrete)                                                                                | Lines                                                                                      |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `assetDisposal(cost, accumulated, proceeds)`                                                      | Dr 1000 `proceeds`, Dr 1590 `accumulated`, Dr 7500 loss (or Cr 7500 gain) / Cr 1500 `cost` |
+| `subsidiaryInvestment(amount)`                                                                    | Dr 1800 / Cr 1000                                                                          |
+| `intercompanyLoan(amount, side)`, `intercompanyRepayment(amount, side)`                           | section 3.3                                                                                |
+| `dividendPaid(amount)`, `dividendReceived(amount, account)`                                       | Dr 3100 / Cr 1000; Dr 1000 / Cr 7200 or 7210                                               |
+| `taxProvision(amount)`, `taxProvisionReversal(amount)`, `taxPayment(amount)`, `taxRefund(amount)` | section 7                                                                                  |
+| M1 discrete builders                                                                              | `openingCapital`, `capex`, `loanDrawdown`, `loanRepayment`, `closingEntry`                 |
 
 New `SPEND_CLASS` keys: discretionary `freight`, `goodsPurchase`, `research`, `marketing`,
 `intercompanyTransfer`, `contractTermination`; non-discretionary `logisticsExpense`, `rent`,
@@ -211,7 +244,7 @@ finance's overdraft flags stay exact after every tick. There is no group relief 
 
 ## 8. Period close with consolidation
 
-`close` on `isMonthEnd`, in this order:
+`close` runs **every tick**: steps 1, 2 and 4 only on `isMonthEnd`, step 3 daily.
 
 1. Per entity (`sortedKeys`): quarter-end tax provision; `month` report; `quarter` report;
    on `isYearEnd` the `year` report, loss layers, closing entry, `yearOpening`; `monthOpening`.
@@ -219,9 +252,12 @@ finance's overdraft flags stay exact after every tick. There is no group relief 
    membership changed): the consolidated `month` report from the members' month reports just
    appended; on quarter and year ends the group's `quarter`/`year` report is `combineReports` of
    its own month reports in the period (membership may have changed; flows still add).
-3. Retention (section 9). Reset `coalesce`.
+3. Journal pruning, daily; report trimming on month ends (section 9). Reset `coalesce`.
 4. `period.closed` per appended entity report and `period.group_closed { rootId, kind, year, month }`
    per group report.
+
+From v3 every `byAccount` record written into a report is **sparse**: accounts whose amount is 0
+are omitted, and a missing code means 0 (the rule migrated reports already follow).
 
 Consolidated month report, with `M_e` the member reports, `Σ` over members, `S` the subsidiaries
 (members other than the root), `own(s) = s.ownershipBps / 10000`, and `eff(s)` the product of `own`
@@ -254,20 +290,53 @@ ADR-021.
 
 ## 9. Retention (ADR-019)
 
-At step 3 of the close: drop journal entries with `tick < state.tick − retention.journalDays` from
-the front (`journalPruned += n`); per entity and per group keep the last `monthReports`,
-`quarterReports`, `yearReports` reports of each kind (order preserved). A dissolved entity's ledger
-and group are deleted by `closeEntity`.
+**Journal, every tick** (step 3 of the close, after the day's last posting): one pass over
+`journal`, keeping order. An entry is removed when `entry.tick <= tick − flowDays` (coalesced/flow
+entries, `coalesce === true`) or `entry.tick <= tick − discreteDays` (all others). For every
+removed entry and each of its lines: `entities[entry.entityId].journalOpening[line.account] += line.debit − line.credit`
+(zero results deleted, so the record stays sparse). `journalPruned += removed`.
+
+**Replay identity** (the reason openings are carried; checked by qa every tick):
+
+```
+for every entity e and account a:
+  (e.journalOpening[a] ?? 0) + Σ over retained entries of e of (debit − credit on a) === e.accounts[a].balance
+```
+
+It holds at `init` (empty openings, every balance explained by an entry) and is preserved by `post`
+(entry and balance change together, merged or not) and by pruning (what leaves the sum enters the
+opening). A balance changed by anything other than `post` breaks it on the same tick, which is what
+makes "money moves only through the ledger" testable under pruning. `closeEntity` deletes the
+ledger together with its openings; entries of a deleted entity are removed in the same pass.
+
+**Reports, month ends:** per entity and per group keep the last `monthReports`, `quarterReports`,
+`yearReports` reports of each kind (order preserved).
+
+Sizing (ADR-019, measured at about 1.5 µs of hash per entry): about 30 legal entities with about 15
+flow kinds each give about 450 coalesced entries per day, so `flowDays 3` retains about 1,400
+entries (about 2 ms of hash, about 0.35 MB); thirty days would be about 13,500 entries and about
+20 ms, hence the default. Discrete entries number tens per company per year. The v2 to v3
+migration prunes an existing journal once with the same rule, so old saves shrink on load.
 
 ## 10. Service additions and the finance delta
 
 ```ts
-interface ConsolidatedBalanceSheet extends BalanceSheet { members: CompanyId[]; goodwill: Money; nonControllingInterest: Money }
+interface ConsolidatedBalanceSheet extends BalanceSheet {
+  members: CompanyId[];
+  goodwill: Money;
+  nonControllingInterest: Money;
+}
 interface AccountingApi {
   /* M1 methods */
   openEntity(entityId: CompanyId, parentId?: CompanyId, options?: { ownershipBps?: number }): void;
-  setParent(entityId: CompanyId, parentId: CompanyId | null, ownershipBps: number, investmentCost: Money, acquisitionEquity: Money): void; // M3 acquisitions
-  closeEntity(entityId: CompanyId): void; // InvariantError('accounting.close_nonzero') unless every balance is 0; deletes the ledger
+  setParent(
+    entityId: CompanyId,
+    parentId: CompanyId | null,
+    ownershipBps: number,
+    investmentCost: Money,
+    acquisitionEquity: Money,
+  ): void; // M3 acquisitions
+  closeEntity(entityId: CompanyId): void; // InvariantError('accounting.close_nonzero') unless every 1xxx and 2xxx balance is 0; posts one final entry clearing the remaining equity and income balances (they sum to 0), then deletes the ledger and its group
   rootOf(entityId: CompanyId): CompanyId; //                        read
   groupOf(rootId: CompanyId): readonly CompanyId[]; //              read
   consolidatedBalanceSheet(rootId: CompanyId): ConsolidatedBalanceSheet; // read; a single-entity group returns its own sheet
@@ -290,8 +359,8 @@ policy rate now moves monthly, and a loan keeps the rate of its issue day; `Fina
 ## 11. Determinism notes
 
 No RNG. `sortedKeys` over entities, groups and members. Integer arithmetic throughout; the only
-floats are tax rates and basis-point ratios fed to `scaleMoney`. The coalesce index is state (it
-must survive a snapshot taken mid-tick in tests) and is valid for one tick.
+floats are tax rates and basis-point ratios fed to `scaleMoney`. The coalesce index is state
+(services keep nothing between calls, ARCHITECTURE.md section 11) and is valid for one tick.
 
 ## 12. Invariants qa will check (`checkLedgerInvariants(state: { accounting; companies; tick }, content)`)
 
@@ -308,8 +377,12 @@ must survive a snapshot taken mid-tick in tests) and is valid for one tick.
    non-negative.
 7. Tax: `provisionedYtd >= 0`, and 0 after a year-end close; loss layers positive, ascending, inside
    the carryforward window; 4-7xxx balances are 0 after a year end (M1) with the tax entry included.
-8. Retention: report counts within policy; no journal entry older than
-   `journalDays + 30` ticks; `journalPruned` never decreases.
+8. Retention: report counts within policy; no flow entry older than `flowDays` and no entry older
+   than `discreteDays`; `journalPruned` never decreases; `byAccount` records hold no zero.
+   **Replay identity** (section 9) for every entity and account, every tick. qa additionally keeps
+   the previous tick's balances and asserts that every balance change equals the lines posted that
+   tick (the journal entries with `tick === state.tick − 1`, read before they can be pruned:
+   `flowDays >= 1` guarantees they are still present).
 9. Every `active` company has a ledger and every ledger belongs to an `active` company.
 
 ## 13. Tests the owner must ship
@@ -331,7 +404,11 @@ must survive a snapshot taken mid-tick in tests) and is valid for one tick.
 - fast-check: random group structures (up to 6 entities, depth 3) and random paired postings keep
   invariants 3, 4 and 6.
 - Retention: after 5 simulated years the journal length and report counts are constant from year 2
-  on; reports still combine into quarters and years.
+  on; reports still combine into quarters and years; canonical size of the accounting slice is flat
+  between year 2 and year 5.
+- Replay identity: holds every tick over 720 ticks of mixed flow and discrete postings with
+  `flowDays 1`; a test that writes a balance directly (bypassing `post`) is caught on that tick;
+  pruning an entity's last entry leaves `journalOpening === balances`.
 - `init` capitalises companies through `scenarioIndex`; a company created mid-run gets no opening
   entry from accounting.
 - Determinism and snapshot/restore mid-run, including a snapshot between two coalesced postings.

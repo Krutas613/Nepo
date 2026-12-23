@@ -115,11 +115,25 @@ Money is formatted from minor units by the UI (`1234567 -> 12,345.67`); the sim 
 
 ## 6. Save / load
 
-`const text = JSON.stringify(snapshot(world))` to `localStorage` (`nepo/save/<slot>`) and as a file
-download; load with `restore(JSON.parse(text), DEFAULT_SYSTEMS)` (handles `SnapshotError`
-`invalid`/`too_new`/`no_migration`/`hash_mismatch`/`scenario_mismatch` with a message). The content
-pack is inside the snapshot's `scenario`, so a save loads without the data files. After load the UI
-shows `hashState(world.state)` so a player can compare two runs.
+Saves are stored in **IndexedDB** (database `nepo`, object store `saves`, key = slot name, value =
+`{ slot, savedAt, tick, scenarioId, snapshot }` with `snapshot` the object returned by
+`snapshot(world)`, stored by structured clone, not as a string) and offered as a file download
+(`JSON.stringify(snapshot)`). `localStorage` is **not** used for saves: its 5 to 10 MB per-origin
+quota was exhausted after 1.5 to 8 game years in M1 (superseded M1 wording). `localStorage` may
+keep small UI preferences only. `savedAt` is wall-clock time read by the UI, outside the sim.
+
+Load with `restore(snapshot, DEFAULT_SYSTEMS)`; handle every `SnapshotError` code with a message:
+`invalid`, `too_new`, `no_migration`, `hash_mismatch`, `scenario_mismatch`, and from the M1
+follow-up in ARCHITECTURE.md section 11, `scenario_hash_mismatch`, `systems_mismatch` and
+`content_reference`. A failed IndexedDB write (quota, private mode) is reported to the player and
+the file download is offered as the fallback. The content pack is inside the snapshot's `scenario`,
+so a save loads without the data files. After load the UI shows `hashState(world.state)` so a
+player can compare two runs.
+
+Size expectations: the sim bounds state (ADR-019; `docs/design/performance.md` targets 5 MB of
+canonical JSON at target scale, independent of years played), so a save is a few megabytes whatever
+the game length. The UI's own chart buffers (daily series) may be stored beside the snapshot in the
+same record under a separate key; they are never part of `WorldState`.
 
 ## 7. Sim root composition (orchestrator applies; `packages/sim/src/index.ts`)
 

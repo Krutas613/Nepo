@@ -15,7 +15,7 @@ single absent supplier collapse a whole chain permanently.
 - **Sellers post listings** (`logistics.set_listing`): stock of one product at one facility or
   warehouse, an ask price (or `null` = wholesale reference) and a reserve quantity kept for own use.
   **Buyers do not post bids**: a supply rule with a `market` source and an optional `maxUnitPrice`
-  buys the cheapest *delivered* unit (ask plus freight) each day. Trades execute at the ask.
+  buys the cheapest _delivered_ unit (ask plus freight) each day. Trades execute at the ask.
 - **Contracts** (`contract.propose`/`accept`) fix price, daily quantity, duration and a per-unit
   penalty between two named companies and deliver through the same shipment pipeline.
 - **The NPC source is the seller of last resort for every product**: raw materials at the commodity

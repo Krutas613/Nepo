@@ -19,30 +19,41 @@ Phases: **`apply`** (commands) and **`logistics`** (section 6). No `market` hand
 Holders. A holder is identified by its entity id alone (`HolderId = FacilityId | WarehouseId | StoreId`;
 the prefix gives the kind):
 
-| Holder    | As a source                                | As a destination                          | Ledger account |
-| --------- | ------------------------------------------ | ----------------------------------------- | -------------- |
-| facility  | its finished-goods lots (`outputs`)        | its input lots (`inputs`)                 | 1210 / 1200    |
-| warehouse | its lots                                   | its lots                                  | 1215 (new)     |
-| store     | never                                      | its shelf lots                            | 1230           |
+| Holder    | As a source                         | As a destination          | Ledger account |
+| --------- | ----------------------------------- | ------------------------- | -------------- |
+| facility  | its finished-goods lots (`outputs`) | its input lots (`inputs`) | 1210 / 1200    |
+| warehouse | its lots                            | its lots                  | 1215 (new)     |
+| store     | never                               | its shelf lots            | 1230           |
 
 ## 2. Content (`data/logistics/`)
 
 ```ts
 interface TransportMode {
-  id: TransportModeId; name: string;
+  id: TransportModeId;
+  name: string;
   universal: boolean; //             true = usable between any two cities (road)
   fixedCost: Money; //               per shipment, epoch prices
   costPerThousandUnitKm: Money; //   per 1,000 bulk-units per km
   speedKmPerDay: number; //          int >= 1
   minLeadTicks: number; //           int >= 0, applies when distance > 0
 }
-interface Route { from: CityId; to: CityId; mode: TransportModeId; distanceKm?: number } // symmetric; required for non-universal modes
+interface Route {
+  from: CityId;
+  to: CityId;
+  mode: TransportModeId;
+  distanceKm?: number;
+} // symmetric; required for non-universal modes
 interface WarehouseType {
-  id: WarehouseTypeId; name: string;
-  buildCost: Money; constructionTicks: number; dailyOperatingCost: Money;
+  id: WarehouseTypeId;
+  name: string;
+  buildCost: Money;
+  constructionTicks: number;
+  dailyOperatingCost: Money;
   capacity: Quantity; //                       bulk-units: Σ quantity x product.bulk
   storageFeePerThousandUnitDays: Money;
-  usefulLifeMonths: number; salvageFraction: number; cancelRefundFraction: number; // [0, 1]
+  usefulLifeMonths: number;
+  salvageFraction: number;
+  cancelRefundFraction: number; // [0, 1]
 }
 interface LogisticsTunables {
   proposalTtlDays: number; //      14
@@ -83,55 +94,97 @@ type HolderId = FacilityId | WarehouseId | StoreId;
 type SourceHolderId = FacilityId | WarehouseId;
 
 interface Warehouse {
-  id: WarehouseId; ownerId: CompanyId; typeId: WarehouseTypeId; cityId: CityId;
+  id: WarehouseId;
+  ownerId: CompanyId;
+  typeId: WarehouseTypeId;
+  cityId: CityId;
   status: 'under_construction' | 'operating';
-  orderedTick: number; completesTick: number;
+  orderedTick: number;
+  completesTick: number;
   lots: Record<ProductId, InventoryLot>; // account 1215
-  cost: Money; accumulatedDepreciation: Money;
-  stats: SiteStats; // schema-m2.md section 4
+  cost: Money;
+  accumulatedDepreciation: Money;
+  stats: SiteStats; // schema-m2.md section 2; meaning per site kind in m2-manufacturing-retail.md section 1
 }
 interface Shipment {
   id: ShipmentId;
   ownerId: CompanyId; //            owner of the goods = owner of the destination
   originCityId: CityId | null; //   null = NPC source
-  destinationId: HolderId; destinationCityId: CityId;
+  destinationId: HolderId;
+  destinationCityId: CityId;
   modeId: TransportModeId | null; // null = NPC delivery
-  dispatchedTick: number; arrivesTick: number;
+  dispatchedTick: number;
+  arrivesTick: number;
   lots: Record<ProductId, InventoryLot>; // account 1220; quantity = units not yet landed; value includes freight
 }
 type SupplySource =
   | { kind: 'holder'; holderId: SourceHolderId } //        a holder of the same group
   | { kind: 'market'; maxUnitPrice: Money | null }; //     cheapest delivered: other groups' listings and the NPC source
-type SupplyResult = 'filled' | 'partial' | 'no_source' | 'no_cash' | 'no_room' | 'destination_unavailable';
+type SupplyResult =
+  'filled' | 'partial' | 'no_source' | 'no_cash' | 'no_room' | 'destination_unavailable';
 interface SupplyRule {
   key: string; //                   `${destinationId}:${productId}`
-  ownerId: CompanyId; destinationId: HolderId; productId: ProductId;
+  ownerId: CompanyId;
+  destinationId: HolderId;
+  productId: ProductId;
   sources: SupplySource[]; //       1..maxSourcesPerRule, priority order
-  reorderPoint: Quantity; targetStock: Quantity; // reorderPoint <= targetStock
+  reorderPoint: Quantity;
+  targetStock: Quantity; // reorderPoint <= targetStock
   modeId: TransportModeId | null;
   enabled: boolean;
   auto: boolean; //                 created by logistics for a facility input; sized every day
-  lastOrderTick: number | null; lastResult: SupplyResult | null;
+  lastOrderTick: number | null;
+  lastResult: SupplyResult | null;
 }
 interface Listing {
   key: string; //                   `${holderId}:${productId}`
-  ownerId: CompanyId; holderId: SourceHolderId; productId: ProductId;
+  ownerId: CompanyId;
+  holderId: SourceHolderId;
+  productId: ProductId;
   askPrice: Money | null; //        null = today's wholesale price
   reserve: Quantity; //             units never sold to others
-  soldMonth: Quantity; soldLastMonth: Quantity; revenueMonth: Money; revenueLastMonth: Money;
+  soldMonth: Quantity;
+  soldLastMonth: Quantity;
+  revenueMonth: Money;
+  revenueLastMonth: Money;
 }
 interface SupplyContract {
   id: ContractId;
-  sellerId: CompanyId; buyerId: CompanyId; proposedBy: CompanyId;
-  productId: ProductId; unitPrice: Money; dailyQuantity: Quantity; durationDays: number; penaltyPerUnit: Money;
-  sourceId: SourceHolderId | null; destinationId: HolderId | null; // each side names its own holder
+  sellerId: CompanyId;
+  buyerId: CompanyId;
+  proposedBy: CompanyId;
+  productId: ProductId;
+  unitPrice: Money;
+  dailyQuantity: Quantity;
+  durationDays: number;
+  penaltyPerUnit: Money;
+  sourceId: SourceHolderId | null;
+  destinationId: HolderId | null; // each side names its own holder
   modeId: TransportModeId | null;
   status: 'proposed' | 'active'; // a terminal outcome deletes the record and emits an event
-  proposedTick: number; startTick: number | null; endTick: number | null;
-  delivered: Quantity; sellerShort: Quantity; buyerShort: Quantity; missedStreak: number;
+  proposedTick: number;
+  startTick: number | null;
+  endTick: number | null;
+  delivered: Quantity;
+  sellerShort: Quantity;
+  buyerShort: Quantity;
+  missedStreak: number;
 }
-interface TransferOrder { ownerId: CompanyId; fromId: SourceHolderId; toId: HolderId; productId: ProductId; quantity: Quantity; modeId: TransportModeId | null; commandSeq: number }
-interface GoodsTally { pickedUp: Quantity; boughtNpc: Quantity; landed: Quantity; liquidated: Quantity } // cumulative
+interface TransferOrder {
+  ownerId: CompanyId;
+  fromId: SourceHolderId;
+  toId: HolderId;
+  productId: ProductId;
+  quantity: Quantity;
+  modeId: TransportModeId | null;
+  commandSeq: number;
+}
+interface GoodsTally {
+  pickedUp: Quantity;
+  boughtNpc: Quantity;
+  landed: Quantity;
+  liquidated: Quantity;
+} // cumulative
 interface LogisticsState {
   warehouses: Record<WarehouseId, Warehouse>;
   shipments: Record<ShipmentId, Shipment>;
@@ -152,19 +205,19 @@ integer-like. A shipment is "waiting" when `arrivesTick <= tick` and it still ex
 Common leading rejections wherever a holder or record is named: `unknown_*`, then `not_owner`
 (owner !== issuer). Params in braces are the `command.rejected` `params` (ADR-018).
 
-| Type                          | Payload                                                                                                       | Further rejections (in order)                                                                                                                                                                                                                                                             | Effect / event                                                                                                              |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `warehouse.build`             | `{ companyId, warehouseTypeId, cityId }`                                                                      | `unknown_warehouse_type`, `unknown_city`, `insufficient_cash {cost, cash}`                                                                                                                                                                                                                | `capex(inflate(buildCost))`; `under_construction`; `warehouse.ordered`                                                      |
-| `warehouse.close`             | `{ warehouseId }`                                                                                             | none                                                                                                                                                                                                                                                                                      | section 7; `warehouse.closed { warehouseId, proceeds, loss, cancelled }`                                                    |
-| `logistics.set_supply_rule`   | `{ destinationId, productId, sources, reorderPoint, targetStock, modeId, enabled }`                           | `unknown_product`, `invalid_rule` (`reorderPoint > targetStock`, no sources, too many), `destination_rejects {code}` (store without a shelf line, product not an input of the facility's recipe), `unknown_source`, `source_not_in_group`, `source_is_destination`, `unknown_mode` | create or replace the rule (`auto: false`); `supply.rule_set`                                                               |
-| `logistics.remove_supply_rule` | `{ destinationId, productId }`                                                                               | `unknown_rule`                                                                                                                                                                                                                                                                            | delete; `supply.rule_removed`                                                                                               |
-| `logistics.transfer`          | `{ fromId, toId, productId, quantity, modeId }`                                                               | `unknown_product`, `invalid_quantity`, `source_not_in_group`, `source_is_destination`, `unknown_mode`                                                                                                                                                                                     | append a `TransferOrder`; executed today in section 6 step 4 (partial fill allowed; the result is in `supply.transfer_done`) |
-| `logistics.set_listing`       | `{ holderId, productId, askPrice, reserve }`                                                                  | `unknown_product`, `invalid_price` (`askPrice !== null && < 1`)                                                                                                                                                                                                                           | create or replace (month tallies kept); `listing.set`                                                                       |
-| `logistics.remove_listing`    | `{ holderId, productId }`                                                                                     | `unknown_listing`                                                                                                                                                                                                                                                                         | delete; `listing.removed`                                                                                                   |
-| `contract.propose`            | `{ companyId, counterpartyId, role: 'seller' \| 'buyer', productId, unitPrice, dailyQuantity, durationDays, penaltyPerUnit, holderId, modeId }` | `unknown_company`, `same_group`, `unknown_product`, `invalid_terms` (price < 1, quantity < 1, duration outside 30..1800, penalty < 0), `unknown_holder`, `holder_not_owner`, `holder_wrong_side` (a store offered as a source)                                                           | issue `ContractId`; `status 'proposed'`; `contract.proposed`                                                                |
-| `contract.accept`             | `{ contractId, holderId }`                                                                                    | `not_counterparty`, `not_proposed`, `unknown_holder`, `holder_not_owner`, `holder_wrong_side`                                                                                                                                                                                             | `status 'active'`, `startTick = tick`, `endTick = tick + durationDays`; `contract.accepted`                                 |
-| `contract.reject`             | `{ contractId }`                                                                                              | `not_party`, `not_proposed`                                                                                                                                                                                                                                                               | delete; `contract.rejected` (the proposer may withdraw with the same command)                                               |
-| `contract.terminate`          | `{ contractId }`                                                                                              | `not_party`, `not_active`, `insufficient_cash {fee, cash}`                                                                                                                                                                                                                                | fee `= mulMoney(penaltyPerUnit, dailyQuantity × min(endTick − tick, terminationFeeDays))` paid to the other party; delete; `contract.terminated { by, fee }` |
+| Type                           | Payload                                                                                                                                         | Further rejections (in order)                                                                                                                                                                                                                                                      | Effect / event                                                                                                                                               |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `warehouse.build`              | `{ companyId, warehouseTypeId, cityId }`                                                                                                        | `unknown_warehouse_type`, `unknown_city`, `insufficient_cash {cost, cash}`                                                                                                                                                                                                         | `capex(inflate(buildCost))`; `under_construction`; `warehouse.ordered`                                                                                       |
+| `warehouse.close`              | `{ warehouseId }`                                                                                                                               | none                                                                                                                                                                                                                                                                               | section 7; `warehouse.closed { warehouseId, proceeds, loss, cancelled }`                                                                                     |
+| `logistics.set_supply_rule`    | `{ destinationId, productId, sources, reorderPoint, targetStock, modeId, enabled }`                                                             | `unknown_product`, `invalid_rule` (`reorderPoint > targetStock`, no sources, too many), `destination_rejects {code}` (store without a shelf line, product not an input of the facility's recipe), `unknown_source`, `source_not_in_group`, `source_is_destination`, `unknown_mode` | create or replace the rule (`auto: false`); `supply.rule_set`                                                                                                |
+| `logistics.remove_supply_rule` | `{ destinationId, productId }`                                                                                                                  | `unknown_rule`                                                                                                                                                                                                                                                                     | delete; `supply.rule_removed`                                                                                                                                |
+| `logistics.transfer`           | `{ fromId, toId, productId, quantity, modeId }`                                                                                                 | `unknown_product`, `invalid_quantity`, `source_not_in_group`, `source_is_destination`, `unknown_mode`                                                                                                                                                                              | append a `TransferOrder`; executed today in section 6 step 4 (partial fill allowed; the result is in `supply.transfer_done`)                                 |
+| `logistics.set_listing`        | `{ holderId, productId, askPrice, reserve }`                                                                                                    | `unknown_product`, `invalid_price` (`askPrice !== null && < 1`)                                                                                                                                                                                                                    | create or replace (month tallies kept); `listing.set`                                                                                                        |
+| `logistics.remove_listing`     | `{ holderId, productId }`                                                                                                                       | `unknown_listing`                                                                                                                                                                                                                                                                  | delete; `listing.removed`                                                                                                                                    |
+| `contract.propose`             | `{ companyId, counterpartyId, role: 'seller' \| 'buyer', productId, unitPrice, dailyQuantity, durationDays, penaltyPerUnit, holderId, modeId }` | `unknown_company`, `same_group`, `unknown_product`, `invalid_terms` (price < 1, quantity < 1, duration outside 30..1800, penalty < 0), `unknown_holder`, `holder_not_owner`, `holder_wrong_side` (a store offered as a source)                                                     | issue `ContractId`; `status 'proposed'`; `contract.proposed`                                                                                                 |
+| `contract.accept`              | `{ contractId, holderId }`                                                                                                                      | `not_counterparty`, `not_proposed`, `unknown_holder`, `holder_not_owner`, `holder_wrong_side`                                                                                                                                                                                      | `status 'active'`, `startTick = tick`, `endTick = tick + durationDays`; `contract.accepted`                                                                  |
+| `contract.reject`              | `{ contractId }`                                                                                                                                | `not_party`, `not_proposed`                                                                                                                                                                                                                                                        | delete; `contract.rejected` (the proposer may withdraw with the same command)                                                                                |
+| `contract.terminate`           | `{ contractId }`                                                                                                                                | `not_party`, `not_active`, `insufficient_cash {fee, cash}`                                                                                                                                                                                                                         | fee `= mulMoney(penaltyPerUnit, dailyQuantity × min(endTick − tick, terminationFeeDays))` paid to the other party; delete; `contract.terminated { by, fee }` |
 
 A `holder` source must belong to a company with the same group root as the destination's owner
 (`AccountingApi.rootOf`). Removing a holder (close, bankruptcy) removes its rules, listings and
@@ -183,12 +236,12 @@ destination's owner.
 **pick(source, P, q, relation)** returns `{ quantity, cost, qualityPoints }` and makes the giver's
 posting. `relation` decides the accounts:
 
-| Relation of seller to `owner`            | Price `p` per order                                     | Giver's cost entry (facility: inside `withdraw`; warehouse: logistics) | Seller's revenue entry       | Owner's entry                |
-| ---------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------- | ---------------------------- |
-| same entity                              | none                                                    | Dr 1220 / Cr 1210 or 1215 (cost)                                        | none                         | none                         |
-| same group, other entity (intercompany)  | `AccountingApi.transferPrice(sellerId, cost)`           | Dr 5900 / Cr 1210 or 1215 (cost)                                        | Dr 1000 / Cr 4900 (`p`)      | Dr 1220 / Cr 1000 (`p`)      |
-| other group (listing or contract)        | listing ask or contract `unitPrice`, times `q`          | Dr 5000 / Cr 1210 or 1215 (cost)                                        | Dr 1000 / Cr 4000 (`p`)      | Dr 1220 / Cr 1000 (`p`)      |
-| NPC source                               | `EconomyApi.buyRaw` / `buyImport` quote                 | none                                                                    | none                         | Dr 1220 / Cr 1000 (total)    |
+| Relation of seller to `owner`           | Price `p` per order                            | Giver's cost entry (facility: inside `withdraw`; warehouse: logistics) | Seller's revenue entry  | Owner's entry             |
+| --------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------- | ----------------------- | ------------------------- |
+| same entity                             | none                                           | Dr 1220 / Cr 1210 or 1215 (cost)                                       | none                    | none                      |
+| same group, other entity (intercompany) | `AccountingApi.transferPrice(sellerId, cost)`  | Dr 5900 / Cr 1210 or 1215 (cost)                                       | Dr 1000 / Cr 4900 (`p`) | Dr 1220 / Cr 1000 (`p`)   |
+| other group (listing or contract)       | listing ask or contract `unitPrice`, times `q` | Dr 5000 / Cr 1210 or 1215 (cost)                                       | Dr 1000 / Cr 4000 (`p`) | Dr 1220 / Cr 1000 (`p`)   |
+| NPC source                              | `EconomyApi.buyRaw` / `buyImport` quote        | none                                                                   | none                    | Dr 1220 / Cr 1000 (total) |
 
 The lot value carried by the shipment is the owner's cost: giver's cost (same entity) or `p`.
 Quality points travel with the units (ADR-020); NPC goods carry `importQuality × q`.
@@ -249,7 +302,7 @@ Storage fees, warehouse operating cost, depreciation and contract penalties are 
    `isMonthEnd` `straightLineCharge` depreciation; update `stats`.
 7. **Report.** For every non-raw product with activity or listings:
    `economy.recordWholesale(P, wanted, listed, traded)` where `listed = Σ over listings of
-   (stock − reserve) × min(1, g)` and `g = clamp(1 − (ask / wholesalePrice − 1) × 2, 0, 1)` (a listing
+(stock − reserve) × min(1, g)` and `g = clamp(1 − (ask / wholesalePrice − 1) × 2, 0, 1)` (a listing
    far above the reference is not counted as supply). On `isMonthStart` roll the listings' month tallies.
 
 Transient indexes built once per phase (never stored): listings by product, city of each holder,
@@ -272,8 +325,19 @@ orders, liquidates its shipments and closes its warehouses as above.
 ## 8. Service (`LOGISTICS_SERVICE: ServiceKey<LogisticsApi>`)
 
 ```ts
-interface RouteQuote { modeId: TransportModeId; distanceKm: number; leadTicks: number; fixed: Money; variable: Money; total: Money }
-interface LiquidationResult { proceeds: Money; loss: Money; units: Quantity }
+interface RouteQuote {
+  modeId: TransportModeId;
+  distanceKm: number;
+  leadTicks: number;
+  fixed: Money;
+  variable: Money;
+  total: Money;
+}
+interface LiquidationResult {
+  proceeds: Money;
+  loss: Money;
+  units: Quantity;
+}
 interface LogisticsApi {
   // reads
   warehouse(id: WarehouseId): DeepReadonly<Warehouse> | null;
@@ -283,7 +347,13 @@ interface LogisticsApi {
   contractsOf(companyId: CompanyId): readonly DeepReadonly<SupplyContract>[];
   inbound(destinationId: HolderId, productId: ProductId): Quantity;
   inTransitValue(ownerId: CompanyId): Money;
-  quoteRoute(fromCity: CityId, toCity: CityId, productId: ProductId, quantity: Quantity, modeId: TransportModeId | null): RouteQuote | null;
+  quoteRoute(
+    fromCity: CityId,
+    toCity: CityId,
+    productId: ProductId,
+    quantity: Quantity,
+    modeId: TransportModeId | null,
+  ): RouteQuote | null;
   // write (phase finance, M3)
   liquidateOwner(ownerId: CompanyId): LiquidationResult;
 }
@@ -318,7 +388,7 @@ route arithmetic; money through `scaleMoney`/`mulMoney`; quantities and quality 
 8. **Goods conservation (invariant 4), per product, world-wide:**
    `manufacturing.tally.produced + logistics.tally.boughtNpc ===
    manufacturing.tally.consumed + manufacturing.tally.disposed + retail.tally.sold + retail.tally.shrunk + retail.tally.disposed
-   + logistics.tally.liquidated(of warehouse and shipment lots) + Σ on hand (facility inputs and outputs, warehouses, shelves) + Σ in transit`.
+   - logistics.tally.liquidated(of warehouse and shipment lots) + Σ on hand (facility inputs and outputs, warehouses, shelves) + Σ in transit`.
 9. **Quality conservation:** the same identity holds for quality points wherever a movement, not a
    transformation, happened: `Σ qualityPoints issued by givers === Σ qualityPoints received`, checked
    per tick on shipments (`Σ lot.qualityPoints` in transit equals picked minus landed minus liquidated).

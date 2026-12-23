@@ -171,11 +171,68 @@ interface PaymentPreview {
   total: Money; // principal + interestAccrued + interestProjected
   monthsRemaining: number;
 }
-function previewNextPayment(loan: DeepReadonly<Loan>, bank: DeepReadonly<Bank>, tick: number): PaymentPreview | null; // null for closed loans
+function previewNextPayment(
+  loan: DeepReadonly<Loan>,
+  bank: DeepReadonly<Bank>,
+  tick: number,
+): PaymentPreview | null; // null for closed loans
 function amortisationSchedule(principal: Money, termMonths: number): Money[]; // already implemented; export it
 ```
 
 `FinanceApi.nextPayment(loanId): PaymentPreview | null` wraps it for sim-internal callers (AI).
+
+### 6a. M1 code-review rulings (design corrections; code changes required)
+
+**R1. Interest accrues to the day whenever principal changes (closes "free credit").** Sections 5
+and 6 accrued only at month end on the balance then outstanding, so principal repaid mid-month paid
+no interest for the days it was outstanding, and a loan drawn at one month end and repaid in `apply`
+at the next (before that day's `finance` phase) cost nothing, indefinitely. Corrected rule:
+
+```
+accrueTo(loan, tick):                                   // the ONLY place loan interest is computed
+  days = tick − loan.lastAccrualTick
+  if loan.lastAccrualTick === loan.drawnTick: days = max(days, 1)   // minimum charge: one day
+  if days <= 0: return
+  rate = annualRate + (consecutiveMissed > 0 ? latePenaltySpread : 0)
+  interest = interestFor(outstanding, rate, days); if > 0 post interestAccrual(interest); accruedInterest += interest
+  lastAccrualTick = tick
+```
+
+- `loan.repay` validates exactly as before (every rejection, including `insufficient_cash` against
+  `amount`, is decided **before** anything is posted, so the command is still fully applied or fully
+  rejected), then calls `accrueTo(loan, tick)` on the **pre-repayment** principal, then splits the
+  payment (interest first, then principal) and posts it.
+- Month end (section 6 step 2) calls the same `accrueTo`; step 3 then pays.
+- **Minimum charge:** the first accrual of a loan covers at least one day, so a draw and full repay
+  on the same tick (or the next) costs one day of interest. There is no origination fee in M1.
+- **A loan drawn on a month-end tick** is not touched by that day's `finance` phase (no accrual, no
+  payment; `tick > drawnTick` stays). Its first accrual and first instalment are at the next month
+  end, for 30 days. A loan drawn mid-month accrues the remaining days at the first month end and
+  pays its first instalment then (unchanged).
+- `previewNextPayment.interestProjected` uses the same day count, including the one-day minimum.
+- Invariant added to section 11: for every non-closed loan, `lastAccrualTick <= state.tick`, and a
+  closed loan has paid interest for every day it was outstanding: over the life of a loan,
+  `Σ interest accrued === Σ over constant-principal intervals of interestFor(principal_k, rate_k, days_k)`
+  (owner test, exact). Test to add: draw 18,000,000 at a month end, repay in full every month end
+  and redraw, for 12 months: total interest equals twelve months of interest within rounding.
+
+**R2. Overdraft is debt in underwriting (closes "hidden overdraft debt").** `debt = bs.liabilities`
+ignored a negative cash balance (a negative asset on `1000`), so an insolvent company with cash of
+−9.26M was scored at leverage 0.87 instead of 3.96 and granted a loan. Corrected section 4:
+
+```
+cash      = accounting.cash(companyId)
+debtAfter = bs.liabilities + principal + max(0, −(cash + principal))     // the draw first repays the overdraft
+leverage  = debtAfter / equity
+```
+
+`equity` is unchanged (it already reflects the negative cash). One pure helper,
+`effectiveDebt(liabilities: Money, cash: Money, draw: Money = 0): Money`, is used by `assessLoan`,
+`availableCreditFor`, `quoteLoan`/`previewLoan` and `LoanQuote.leverageAfter`; `assessLoan` takes
+`cash` as an explicit input. `availableCreditFor` stays a binary search: `debtAfter` is constant
+while the draw only repays the overdraft and rises one for one after that, so it is non-decreasing
+in principal and acceptance remains monotone. Test to add: the −9.26M case is refused with
+`leverage_exceeded`.
 
 ## 7. Service (`FINANCE_SERVICE: ServiceKey<FinanceApi>`; all reads via `handle.state()`)
 

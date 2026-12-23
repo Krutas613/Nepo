@@ -1,6 +1,8 @@
 # ADR-012: Inventory is valued at moving weighted-average cost per holder lot; one ledger account per holder kind
 
-**Status:** Accepted (Milestone 1 design)
+**Status:** Accepted (Milestone 1 design). Amended for M2 by ADR-020 (lots carry integer quality
+points; one lot implementation in accounting) and ADR-017 (account `1215` for warehoused stock; the
+system that gives up the goods posts the movement).
 
 ## Context
 

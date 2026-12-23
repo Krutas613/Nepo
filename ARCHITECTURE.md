@@ -6,21 +6,29 @@ how the law is implemented. Where it says **must**, an implementation that diffe
 says **implementer's call**, the owning agent decides and documents the choice in its module README or
 a code comment.
 
-Decisions with rationale live in `docs/decisions/` (ADR-001 .. ADR-014). Deeper per-module detail lives
+Decisions with rationale live in `docs/decisions/` (ADR-001 .. ADR-026). Deeper per-module detail lives
 in `docs/design/` (`engine.md`, `accounting.md`; M1: `economy.md`, `manufacturing.md`, `retail.md`,
-`finance.md`, `player-flow.md`, and the consolidated schema request `schema-m1.md`).
+`finance.md`, `player-flow.md`, `schema-m1.md`; M2: `m2-economy.md`, `logistics.md`,
+`m2-manufacturing-retail.md`, `m2-accounting-subsidiaries.md`, `schema-m2.md`; M3: `m3-finance.md`,
+`ai-competitors.md`, `schema-m3.md`; M4: `hr.md`; all milestones: `performance.md`). Sections 1 to
+14 describe the architecture as it stands after M1 and say explicitly where M2 or M3 changes it;
+section 15 is the scope per milestone.
 
 ---
 
 ## 1. Module map and dependency direction
 
 ```
-schema  <-  engine  <-  accounting  <-  {economy, manufacturing, logistics, retail, finance, hr}  <-  ai
-                                                                                                      ^
-packages/ui, packages/tools, packages/sim-tests  ---- import only from @nepo/sim public surface -----+
+schema  <-  engine  <-  accounting  <-  economy  <-  manufacturing  <-  retail  <-  logistics  <-  finance  <-  ai
+                                                                                                     hr (M4) --^
+packages/ui, packages/tools, packages/sim-tests  ---- import only from @nepo/sim public surface
 ```
 
-An arrow `A <- B` means B may import A. Nothing imports in the other direction. Concretely:
+An arrow `A <- B` means B may import A (and anything left of A). Nothing imports in the other
+direction. The domain chain is `SYSTEM_ORDER` (section 6.1; **from schema v3 retail precedes
+logistics**, ADR-017): a system may import, and call the service of, only systems earlier in it.
+`hr` imports schema, engine, accounting and economy only and is read by others through `ctx.state`.
+Concretely:
 
 | Directory (`packages/sim/src/...`)                        | Owner                           | May import                                                                                                                                                                                                                                                                               | Exports (public surface via `index.ts`)                                                                                                                                                                                                                                                                                                                         |
 | --------------------------------------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -50,6 +58,15 @@ Rules:
 - Shared types live only in `schema/`. A system's slice type (`AccountingState`, later `EconomyState`)
   is a shared type because the UI and sim-tests read it, so it lives in `schema/` too. Systems request
   changes via `docs/schema-requests.md` (section 14).
+- **Reads versus writes across modules.** Any system may _read_ any slice through `ctx.state` /
+  `handle.state()`, including a later system's (manufacturing reads `state.hr` staffing), and may
+  apply an earlier module's exported **pure** functions to that read-only state (finance computes
+  `balanceSheet(getLedger(state.accounting, id))`); no private copy of the numbers is kept. Every
+  _write_ to another slice goes through the owning system's service, and only an earlier system's.
+- **M2/M3 imports** (the chain above): logistics imports economy, manufacturing and retail (it is the
+  only mover of goods, ADR-017); retail no longer imports manufacturing; finance additionally imports
+  manufacturing, retail and logistics for `liquidateOwner` (ADR-024); `ai` imports everything and
+  calls read methods only (ADR-025).
 - `packages/sim-tests` composes the world explicitly (`createWorld({ seed, scenario, systems: [accountingSystem] })`)
   until `DEFAULT_SYSTEMS` exists in the sim root.
 
@@ -76,9 +93,12 @@ interface WorldState {
   economy: EconomyState; // M1 (schema v2): markets, commodity sources, macro indices
   manufacturing: ManufacturingState; // M1: facilities, WIP, input/output lots
   retail: RetailState; // M1: stores, shelf lots, prices, restock policies
-  finance: FinanceState; // M1: loans, credit status
-  // M2: logistics; M3: ai; M4: hr. Each is added by the schema agent as a new required property
-  // (a schema version bump + migration that installs the slice's EMPTY_ value).
+  finance: FinanceState; // M1: loans, credit status; M3 (v4): share registers, valuations, ratings, offers
+  logistics: LogisticsState; // M2 (schema v3): warehouses, shipments, supply rules, listings, contracts
+  ai: AiState; // M3 (schema v4): per-corporation decision memory
+  hr: HrState; // typed in schema v4, used from M4: labour markets, staffing
+  // Each is added by the schema agent as a new required property (a schema version bump + a
+  // migration that installs the slice's EMPTY_ value).
 }
 ```
 
@@ -108,7 +128,13 @@ Collections rule (**must**):
 
 - Keyed collections are `Record<Id, T>` objects. Iteration is always over `sortedKeys(record)`
   (engine utility: `Object.keys(r).sort()`, i.e. UTF-16 code-unit order). Never `for...in`
-  (lint-banned), never `Object.values`/`Object.entries` without sorting.
+  (lint-banned), never `Object.values`/`Object.entries` without sorting. One exception (M1 review):
+  a **commutative reduction over integers** (sum, count, min, max of `Money`/`Quantity`) may iterate
+  unsorted, because no order can change its result. Anything that touches a float, draws from an RNG,
+  emits, posts or issues an id inside the loop must use `sortedKeys`.
+- Every record that gains entries over time has a documented deletion rule, and every history kept
+  in state is a bounded ring (ADR-019, `docs/design/performance.md`): state size is a function of
+  entity counts, never of ticks elapsed.
 - Ordered collections are arrays with a stable, documented order (append-only logs, ascending `seq`).
 - Record keys are never integer-like strings (`/^\d+$/`): V8 stores them as sparse dictionary elements
   (enumeration ~15x slower, measured in M0) and JS enumerates them numerically. Account codes are
@@ -232,21 +258,29 @@ accruals equals the annual rate exactly in expectation.
 ### 6.1 Phase order
 
 Every call to `step(world)` executes the phases below in order. Within a phase, systems run in the
-canonical order `SYSTEM_ORDER` (schema): `core, accounting, economy, manufacturing, logistics, retail,
-finance, ai, hr`. The engine sorts registered systems by this order, so caller order is irrelevant.
+canonical order `SYSTEM_ORDER` (schema). M1 (schema v2): `core, accounting, economy, manufacturing,
+logistics, retail, finance, ai, hr`. **From schema v3 (M2): `core, accounting, economy,
+manufacturing, retail, logistics, finance, ai, hr`** (ADR-017: logistics must be able to call the
+services of every holder of goods; no M1 world registers a logistics system and RNG streams are
+keyed by name, so the reorder changes no M1 hash). The engine sorts registered systems by this
+order, so caller order is irrelevant.
 
-| #   | Phase        | Who                                       | What                                                                                                                                                                                                                                                                   | Why here                                                                                                                            |
-| --- | ------------ | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| 0   | `ingest`     | engine                                    | Drain `state.pendingCommands` (ascending `seq`), reject commands whose issuer is not in `state.companies` or whose type has no handler, route the rest to the handling system's inbox for this tick.                                                                   | Commands issued during tick t-1 (AI) or between ticks (player) take effect at the start of tick t; everyone sees the same inputs.   |
-| 1   | `apply`      | all systems                               | Each system processes its routed commands: validate semantics (ownership, affordability), mutate own slice, post to the ledger, emit events, or `ctx.reject`.                                                                                                          | Decisions are applied before any simulation so the day's activity reflects them.                                                    |
-| 2   | `macro`      | economy                                   | Macro indices (inflation, policy rate; M2 business cycle); update every reference price and commodity price from the **previous day's** tallies (ADR-011); open today's baseline demand.                                                                               | Depends on nothing produced today; everything else reads it. Prices for day t are fixed before anyone trades on day t.              |
-| 3   | `production` | manufacturing (hr later)                  | Construction completion, WIP completion, JIT input purchases (`EconomyApi.quoteRaw/buyRaw`), batch starts, daily operating cost, month-end depreciation.                                                                                                               | Needs today's input prices (macro).                                                                                                 |
-| 4   | `logistics`  | logistics (M2)                            | Advance shipments, arrivals into warehouses/stores (`RetailApi.receive`), fulfil transfer orders. **M1: no handler**; retail restocks directly in `market` (ADR-013).                                                                                                  | Needs today's production output.                                                                                                    |
-| 5   | `market`     | retail; economy and manufacturing from M2 | Retail: construction completion, restock from own factories (`ManufacturingApi.withdraw`), then sales via `EconomyApi.clearConsumerMarket`, shrinkage, operating cost, month-end depreciation. M2: economy B2B/commodity clearing, manufacturing B2B deliveries.       | Needs goods on shelves and today's demand/prices (macro). Economy runs before retail here, hence the previous-day tallies in macro. |
-| 6   | `finance`    | finance                                   | Daily overdraft check and penalty accrual (ADR-014); month-end interest accrual and scheduled repayments; missed payments and defaults. M3: dividends, stock price, ratings.                                                                                           | Needs the day's cash flows (market) to assess liquidity.                                                                            |
-| 7   | `close`      | accounting **only**                       | On `isMonthEnd`: accounting computes the month's statements, then quarter/year work (consolidation and tax from M2, the year-end closing entry). No other system may register `close`; period-end postings belong in the poster's own phase on `isMonthEnd` (ADR-009). | Runs after every money movement of the day so statements are complete and the closing entry leaves income accounts at zero.         |
-| 8   | `decide`     | ai (M3; no handler in M1)                 | Read state and today's events, submit commands for tick t+1 via `ctx.submit`.                                                                                                                                                                                          | AI sees the completed day exactly as the player will; its commands queue like the player's.                                         |
-| 9   | `finalize`   | engine                                    | Seal the event log, `state.tick += 1`, run debug checks if requested.                                                                                                                                                                                                  | Nothing after this may touch state.                                                                                                 |
+The table gives each phase's participants per milestone. "Who" lists systems in `SYSTEM_ORDER`.
+
+| #   | Phase        | Who (M1)                             | Who (M2)                                                                                   | Who (M3)               | What                                                                                                                                                                                                                                                                                                                                                              | Why here                                                                                                                          |
+| --- | ------------ | ------------------------------------ | ------------------------------------------------------------------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | `ingest`     | engine                               | engine                                                                                     | engine                 | Drain `state.pendingCommands` (ascending `seq`); reject commands whose issuer is unknown, **not `active` (M2: `issuer_inactive`)**, or whose type has no handler; route the rest.                                                                                                                                                                                 | Commands issued during tick t-1 (AI) or between ticks (player) take effect at the start of tick t; everyone sees the same inputs. |
+| 1   | `apply`      | core, manufacturing, retail, finance | + accounting (subsidiary and intercompany commands; tax payment on its due day), logistics | + hr (M4)              | Each system processes its routed commands: validate semantics, mutate own slice, post, emit, or `ctx.reject`.                                                                                                                                                                                                                                                     | Decisions are applied before any simulation so the day's activity reflects them.                                                  |
+| 2   | `macro`      | economy                              | economy                                                                                    | economy                | M1: inflation step, reference and commodity prices from the **previous day's** tallies (ADR-011), open demand. M2: business cycle, monthly inflation and policy rate, commodity shocks, wholesale references, anchors (ADR-015/016).                                                                                                                              | Depends on nothing produced today. Prices for day t are fixed before anyone trades on day t.                                      |
+| 3   | `production` | manufacturing                        | manufacturing                                                                              | manufacturing; hr (M4) | Construction, WIP completion, batch starts, operating cost, month-end depreciation. M1 also buys inputs just in time; **M2: starts from stock only** (logistics procures), plus R&D. M4: hr hires, pays payroll, sets next-day efficiency.                                                                                                                        | Needs today's prices (macro).                                                                                                     |
+| 4   | `logistics`  | none (ADR-013)                       | logistics                                                                                  | logistics              | **M2:** arrivals (`receiveInput`, `receive`), contract deliveries, one-off transfers, standing supply rules (own holders, rivals' listings, the NPC source), warehouse costs, wholesale tallies to economy (`logistics.md` section 6).                                                                                                                            | Needs today's production output; lead time 0 lands before `market`.                                                               |
+| 5   | `market`     | retail                               | retail                                                                                     | retail                 | M1: restock from own factories, sell, shrinkage, operating cost, depreciation. **M2: no restock**; one `clearConsumerMarket` per `(market, product)` with every store's offer, then costs, marketing and the brand update. Economy has no `market` handler in any milestone: B2B trade is executed by logistics in phase 4 against economy's wholesale reference. | Needs goods on shelves and today's demand and prices.                                                                             |
+| 6   | `finance`    | finance                              | finance                                                                                    | finance                | Overdraft check and accrual (ADR-014); month-end loan accrual and payments; flags. M3: sentiment, quarterly valuation and rating, stock prices, tender-offer resolution, bankruptcy resolution, entrants (`m3-finance.md` section 5).                                                                                                                             | Needs the day's cash flows to assess liquidity.                                                                                   |
+| 7   | `close`      | accounting                           | accounting                                                                                 | accounting             | M1: on `isMonthEnd`, statements and the year-end closing entry. **M2: runs every tick** for journal pruning (ADR-019); on month ends adds quarter-end tax provision, consolidated group reports and report trimming. No other system may register `close` (ADR-009).                                                                                              | After every money movement of the day, so statements are complete and the closing entry leaves income accounts at zero.           |
+| 8   | `decide`     | none                                 | none                                                                                       | ai                     | **M3:** reconcile corporations, then per corporation the due decision classes; submit commands for tick t+1 via `ctx.submit`. Service writes throw here (ADR-025).                                                                                                                                                                                                | AI sees the completed day exactly as the player will; its commands queue like the player's.                                       |
+| 9   | `finalize`   | engine                               | engine                                                                                     | engine                 | Seal the event log, `state.tick += 1`, run debug checks if requested.                                                                                                                                                                                                                                                                                             | Nothing after this may touch state.                                                                                               |
+
+Day shape from M2: prices (2), make (3), move (4), sell (5), settle (6), book (7), think (8).
 
 Systems may register handlers for phases 1-8 only. `ingest` and `finalize` are engine-only; registering
 them is `InvariantError('systems.invalid_phase')`. `close` is accounting-only: `createWorld`/`restore`
@@ -367,6 +401,28 @@ own slice (via `handle.slice()`). Services are created at `createWorld`/`restore
 and are not part of state. Service calls are synchronous and happen inside the caller's phase, so
 their ordering is deterministic.
 
+Service rules (**must**):
+
+- **Earlier only.** Code of system X (a phase handler or X's own service) may call the service of a
+  system **earlier** than X in `SYSTEM_ORDER`, never a later one. `handle.services` is the live
+  registry, so a later service is technically reachable; using it is a dependency-direction
+  violation caught in review (and by the import rule of section 1: X cannot import the later
+  module's `ServiceKey`). When a design seems to need a later call, either the order is wrong
+  (ADR-017 moved retail before logistics for exactly this) or the later system should act from state
+  on its own phase (manufacturing merges research after an acquisition by observing
+  `state.companies`; the AI reconciles its corporations the same way).
+- **Content through the handle.** A service reads content with `handle.scenario()`; it never copies
+  content into its slice or a closure.
+- **Reads are not mutations.** Read methods use `handle.state()`; only a method that changes the
+  slice calls `handle.slice()` (the ownership check above depends on it).
+- **No writes in `decide` (M3).** While the engine runs phase `decide`, `handle.slice()` throws
+  `InvariantError('services.write_in_decide')`. The AI can therefore use every read method and no
+  write method of any service; its only outputs are `ctx.submit` and its own slice (ADR-025).
+- **The engine's company service (M2).** The built-in `core` system registers `COMPANY_SERVICE`
+  (`create`, `setParent`, `setController`, `setStatus`, `rootOf`, `groupOf`;
+  `docs/design/m2-accounting-subsidiaries.md` section 3.1). It is the only way a company is created,
+  re-parented or dissolved after `createWorld`; accounting and finance are its callers (ADR-021).
+
 ### 6.3 Engine public API
 
 ```ts
@@ -467,6 +523,17 @@ Lifecycle:
    reject a command; partial application is a bug.
 4. Rejections never throw. Throwing from command handling is reserved for `InvariantError` (section 12).
 
+**The issuer is the acting legal entity (M2, ADR-021).** A controller (the player, or one AI
+corporation) may issue as any `active` company of its group; handlers keep the plain
+`owner === issuer` test and never walk the parent chain. `ingest` rejects an issuer that is not
+`active` (`issuer_inactive`); `ctx.submit` in `decide` rejects an issuer whose `controller` is not
+`ai`. Which human-facing company the UI issues for is the UI's choice among the player's group.
+
+**Rejections are structured (schema v3, ADR-018).** `ctx.reject(command, code, reason, params?)`:
+`code` is the stable identifier listed in the design doc's rejection table, `params` a flat record of
+strings and numbers (money as integer minor units) for the UI to format, `reason` developer prose
+that the UI does not parse or display.
+
 Each command type has exactly one handling system (engine checks `handles` for duplicates at
 `createWorld`; duplicate -> `InvariantError('commands.duplicate_handler')`). `company.rename` is
 handled by the engine's `core` system (M0 end-to-end test of routing, rejection and events): target
@@ -492,6 +559,15 @@ hashed (ADR-007): the log would grow without bound and events must never be the 
 one system's state reaches another. Systems may read `ctx.events` within the same tick (the AI does in
 `decide`); anything a system needs across ticks must be in some slice. The UI's event log is the UI's
 own buffer of `TickResult.events`.
+
+**Event volume policy (ADR-018; in force from schema v3).** An event reports a **transition**: a
+command outcome or a change in the discrete state of an entity. A **flow**, anything that recurs per
+entity per day in steady state (a sale, a posting, a delivery, a purchase, a completed batch, an
+accrual), is never an event: it is a tally or a bounded history in state. Status-like conditions are
+edge-triggered (emitted when the status changes, not while it lasts). Budget at target scale: mean
+below 200 events per tick, hard cap 5,000 (a qa invariant). The M1 flow events (`ledger.posted`,
+`store.sold`, `store.restocked`, `commodity.purchased`, `production.completed`) are retired in v3;
+until then consumers filter (the UI drops `ledger.posted` from its buffer).
 
 ---
 
@@ -642,7 +718,24 @@ Because `close` is accounting-only and runs after every domain phase (section 6.
 system that must post on a period boundary (depreciation, rent, payroll) posts in its own phase on the
 tick with `isMonthEnd`, and the entry is included in that month's statements.
 
-Tax and consolidation with intercompany elimination are M2 (section 15).
+### 8.5 M2: tax, groups, and a bounded journal
+
+Specified in `docs/design/m2-accounting-subsidiaries.md`; the rules other systems rely on:
+
+- **Journal coalescing and retention (ADR-019).** Flow postings merge into one entry per
+  `(entity, source, memo)` per day; flow entries are kept 3 days and discrete entries 360 (content
+  defaults), pruned daily in `close`. Each ledger carries `journalOpening`, and the **replay
+  identity** `journalOpening[a] + Σ retained (debit − credit) === balance[a]` holds for every entity
+  and account after every tick. This is the testable form of "money moves only through the ledger".
+  `post` keeps its signature; `ledger.posted` is no longer emitted.
+- **Lots** (`InventoryLot` with integer `qualityPoints`, ADR-020) and the straight-line depreciation
+  schedule have one implementation, exported by accounting.
+- **Legal entities and groups (ADR-021).** Tax is per entity (provision at quarter-end close, cash
+  on the payment day in `apply`). Consolidated reports are computed at close by summing member
+  reports and eliminating by account (`1800`, `1900`/`2900`, `4900`, `7210`); they are never posted.
+- **Overdraft is debt.** A negative `1000` balance is bank borrowing; credit measures use
+  `liabilities + max(0, −cash)` (ADR-014 as corrected).
+- **Authored money is in epoch prices** and is indexed with `EconomyApi.inflate` when charged (ADR-026).
 
 ---
 
@@ -747,6 +840,35 @@ agent from the schema agent's migration notes in `docs/schema-requests.md`; miss
 `no_migration`); deep-validate with `SnapshotSchema`; recompute the hash and compare with
 `snapshot.hash` **when no migration ran** (mismatch -> `hash_mismatch`); require a slice for every
 registered system (`InvariantError('restore.missing_slice')`); rebuild services without calling `init`.
+(This is the sequence as first built. The save-integrity follow-up below supersedes two points of
+it: the hash is verified on the stored state _before_ migration, always; and the system set is
+checked against the envelope.)
+
+**Save integrity (M1 review; engine and schema follow-up, additive envelope fields, required from
+schema v3).** The envelope gains `scenarioHash` (the `hashState` function applied to
+`canonicalJson(scenario)`) and `systems` (the registered `SystemId`s in `SYSTEM_ORDER`). `restore`
+then does, in this order:
+
+1. Parse the envelope (`invalid`); refuse `schemaVersion > SCHEMA_VERSION` (`too_new`).
+2. **Verify `hash` against the state exactly as stored, before any migration** (`hash_mismatch`).
+   A file that claims an old `schemaVersion` no longer skips the check; a raw state that
+   `canonicalJson` cannot serialise is `invalid`.
+3. Verify `scenarioHash` when present (`scenario_hash_mismatch`): an edited or corrupted scenario
+   or content pack no longer loads silently.
+4. Require the registered system ids to equal `systems` when present (`systems_mismatch`); a save
+   made with one system set cannot be resumed with another. (`restore.missing_slice` cannot fire for
+   typed slices, which always exist; this check replaces it.)
+5. Migrate (`no_migration`), deep-validate with `SnapshotSchema`, and check the scenario/epoch match
+   (`scenario_mismatch`).
+6. Run schema's `checkContentReferences(state, scenario.content)`: every authored id that state uses
+   must resolve in the save's own content (`content_reference`), so a missing recipe is a load
+   error, not a crash on the next step.
+7. Rebuild services without calling `init`.
+
+`createWorld` and `restore` **deep-freeze the world's scenario** (a validated copy, not the caller's
+object), so content cannot be mutated at run time; frozen objects cost nothing to read.
+`snapshot()` writes both new fields always. Snapshots written before the fields existed load with
+steps 3 and 4 skipped.
 
 Not-yet-typed slices in saves (section 2): `WorldStateSchema` accepts a plain-JSON value under any
 `SystemId` key that has no typed slice yet and validates nothing inside it. Such a key only ever exists
@@ -806,7 +928,17 @@ invariant suite, run **every tick** of every sweep:
 4. Goods conservation across production, transit and sales (M1/M2, via each system's exported checker).
 5. `findNonFinite(state).length === 0`.
 6. Hash stability: identical hash sequence across two runs of the same seed; snapshot/restore equivalence.
-7. Economic sanity (M2+): bounded price volatility, no permanent collapse, no runaway inflation.
+7. Economic sanity (M2+): bounded price volatility, no permanent collapse, no runaway inflation
+   (thresholds in `docs/design/m2-economy.md` section 12).
+8. Replay identity (M2+): per entity and account, `journalOpening + Σ retained entries === balance`,
+   and every balance change of a tick equals that tick's posted lines (ADR-019). Until M2 lands, qa
+   runs the same check against the full M1 journal (opening = 0).
+9. Seeds diverge (M2+): two different seeds on the shipped content never produce the same hash
+   sequence. (M1 draws nothing from the RNG, so every M1 seed follows one trajectory; that is
+   expected in M1 and a failure from M2.)
+10. Event budget (M2+): at most 5,000 events in any tick.
+11. No degenerate outcome (M3): the definitions in `docs/design/ai-competitors.md` section 7.6.
+12. State is bounded (M2+): canonical state size is flat between year 2 and the end of a sweep.
 
 Hooks sim-tests relies on: `createWorld`, `step` (with `checkSliceOwnership` on short runs),
 `submit`, `hashState`, `snapshot`, `restore`, `findNonFinite`, `calendarFromTick` from
@@ -816,7 +948,10 @@ qa may not weaken an invariant; a failing invariant is routed to the owner of th
 
 Performance budget (M0): an empty world steps 1800 ticks (5 years) in under 2 seconds without hashing;
 hashing every tick may add at most an order of magnitude. Systems must not do O(entities²) work per tick
-without an ADR.
+without an ADR. From M2 the budget is `docs/design/performance.md`: at target scale (500 facilities,
+300 stores, 700 product markets, about 30 legal entities) a mean `step` under 5 ms, canonical state
+at most 5 MB and independent of years played, and the per-system rules that keep every phase
+O(entities).
 
 ---
 
@@ -897,7 +1032,23 @@ follows the public-surface policy in section 1 from the end of M0: `export *` of
 `export * as accounting from './accounting/index.js'`, and from M1 one namespace per domain module plus
 `DEFAULT_SYSTEMS = [accountingSystem, economySystem, ...]` in `SYSTEM_ORDER`.
 
-### 15.1 Milestone 1 scope (vertical slice)
+### 15.1 Milestone 1 scope (vertical slice): **delivered**
+
+Status: delivered and reviewed (schema v2, engine with the v1 to v2 migration and
+`ServiceHandle.scenario()`/`.services`, accounting v2, economy, manufacturing, retail, finance,
+`DEFAULT_SYSTEMS`, content pack, scenarios, UI passes 1 and 2). The as-built rulings are recorded in
+each M1 design doc ("As built" blocks). **M1 follow-ups before M2 starts** (small, all specified):
+
+- finance: accrue-to-date on repayment with a one-day minimum (`finance.md` 6a R1); overdraft counted
+  as debt in underwriting (R2); export `previewNextPayment` and `amortisationSchedule`.
+- economy: `expectedCapture` against `demandToday` (`economy.md` section 5).
+- manufacturing: `InvariantError` in `primaryOutput`.
+- engine + schema: save integrity (section 11): pre-migration hash check, `scenarioHash`, `systems`,
+  `checkContentReferences`, frozen scenario.
+- ui: saves in IndexedDB (`player-flow.md` section 6); drop `ledger.posted` from the event buffer.
+- qa: pass `content` to the economy and retail checkers; add the replay check on the full journal;
+  script the strategy comparison of `docs/balance-notes.md` section 6.9.
+- content (game-design's lever 1, confirmed by UI evidence): bread `elasticity 0.6 -> 1.5`.
 
 One raw material, one consumer product, one factory type, one store format, one city/region/market,
 one NPC bank, player company only. Design docs are the contract; this section lists what ships.
@@ -953,3 +1104,88 @@ B2B sales and the economy `market` handler (no third-party buyers in M1); demand
 business cycle, commodity shocks and capacity (constant macro keeps M1 stability testable);
 absorption costing/WIP refinements beyond ADR-012; subsidiaries and intercompany transfer pricing;
 journal retention; `facility.close`/`store.close` and disposals; AI (`decide` unused).
+
+### 15.2 Milestone 2 scope (widen the economy)
+
+About 60 products in chains across 6 groups, 20 cities in 5 regions, logistics, segmented demand,
+commodity and macro dynamics, store formats and brands, subsidiaries with consolidation, tax, and a
+bounded state. ADRs 015 to 022 and 026.
+
+**schema** (v3, `schema-m2.md`, REQ-005): `LogisticsState` typed; `SYSTEM_ORDER` with retail before
+logistics; `InventoryLot.qualityPoints`; `SiteStats`; content additions with **neutral defaults**
+(an M1 pack is a valid M2 pack); 19 new commands, `store.set_restock_policy` removed; flow events
+removed, structured rejections; `Company.status/homeCity/scenarioIndex`; envelope fields required;
+the v2 to v3 migration note.
+
+**engine**: `MIGRATIONS[2]`; `COMPANY_SERVICE`; `issuer_inactive`; `ctx.reject` params; `sortedKeys`
+fast path; `hashStateBySlice`; save-integrity checks required.
+
+**accounting** (`m2-accounting-subsidiaries.md`): shared lot helpers and `straightLineCharge`;
+coalescing, daily pruning with `journalOpening`, report rings; corporate tax with loss carryforward;
+`company.*` commands; consolidated group reports; new accounts and builders.
+
+**economy** (`m2-economy.md`): anchored, segmented clearing with quality, brand and reach; business
+cycle, inflation, policy rate; commodity shocks; wholesale reference and NPC source; `inflate`.
+
+**logistics** (`logistics.md`): warehouses, shipments on `1220`, supply rules, transfer orders,
+listings, contracts, NPC purchases, the goods-conservation identity.
+
+**manufacturing, retail** (`m2-manufacturing-retail.md`): recipe chains, raw producers, quality,
+R&D; formats, location tiers, brand, unmet demand; `close`/cancel/delist; `SiteStats`; no
+procurement or restocking of their own.
+
+**finance** (delta in `m2-accounting-subsidiaries.md` section 10): underwriting on the group's
+consolidated balance sheet; indexed thresholds.
+
+**content**: the authoring brief in `schema-m2.md` section 9. **ui**: supply rules, listings,
+contracts, subsidiaries, group statements, tax; structured rejections. **qa**: every "Invariants qa
+will check" list of the M2 docs; scripted command-only companies; seeds-diverge and bounded-state
+checks; benchmarks of `performance.md`.
+
+**Exit criteria (BUILD_INSTRUCTIONS M2):** bounded volatility and no permanent collapse over 10
+years on 10 seeds (`m2-economy.md` section 12.5), all invariants green, budgets of `performance.md`
+section 8 met.
+
+**Deferred to M3:** AI, equity, ratings, M&A, bankruptcy resolution (`credit.insolvent` remains a
+flag with no bound, ADR-014 as corrected). **Declined for M2/M3:** selling single sites between
+companies, an NPC buyer or export market, bid-side order books, group tax relief.
+
+### 15.3 Milestone 3 scope (rivals and depth)
+
+Ten AI corporations on the player's command set; equity, stock prices, valuation, tender offers,
+credit ratings; bankruptcy that terminates. ADRs 023 to 025.
+
+**schema** (v4, `schema-m3.md`, REQ-006): `AiState` and `HrState` typed (no untyped slice remains);
+finance equity types; AI, equity, rating, merger, bankruptcy and HR content with defaults;
+`Scenario.rules/features/goals`, `ScenarioCompany.aiProfileId`; 9 commands; the v3 to v4 migration.
+
+**engine**: `MIGRATIONS[3]`; `services.write_in_decide`; issuer-controller check in `ctx.submit`.
+
+**finance** (`m3-finance.md`): share registers, IPO/issue/buyback/dividends, valuation, bounded
+price process, ratings driving spreads, one-time loan restructuring, tender offers, atomic
+bankruptcy, entrants. **Bonds deferred.**
+
+**ai-competitors** (`ai-competitors.md`): `decide`-only system, profiles and difficulty as data,
+five staggered decision classes, guard rails.
+
+**manufacturing, retail, logistics**: `liquidateOwner`; research merge on acquisition.
+**accounting**: `setParent`, `closeEntity`, equity builders, goodwill and non-controlling interest
+in group reports. **game-design**: scenarios of `schema-m3.md` section 8 and balance passes on
+`data/ai/`. **ui**: equity, M&A, ratings, rivals. **qa**: M3 invariants and the 20 x 20 sweep.
+
+**Exit criteria (BUILD_INSTRUCTIONS M3):** 10 AI corporations run 20 years on 20 seeds with none of
+the degenerate outcomes defined in `ai-competitors.md` section 7.6.
+
+### 15.4 Milestone 4 scope (polish and extension)
+
+- **hr** (`hr.md`): labour markets, staffing, payroll replacing the recipe labour placeholder,
+  management capacity; optional per scenario (`features.hr`).
+- **Save-game UX**: slots, autosave, save metadata, import/export, migration messages; the UI's own
+  chart buffers stored beside the snapshot (never inside `WorldState`).
+- **Scenario selection** and goal tracking (`ScenarioGoal`), including the takeover-ends-game rule.
+- **Charts and reporting polish**: long-run charts from the monthly histories in state; group and
+  segment reports; per-site profit views.
+- **Performance profiling at target scale**: the reported budgets of `performance.md` become gates;
+  profile the logistics phase and month-end closes first.
+- **Tutorial**: a scripted scenario on the vertical-slice content.
+- Candidates to revisit: site sales between companies, export markets, bonds, unions and strikes.

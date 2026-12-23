@@ -15,7 +15,7 @@ contracts and lead times.
 ## Decision
 
 - **`SYSTEM_ORDER` becomes `core, accounting, economy, manufacturing, retail, logistics, finance,
-  ai, hr`** (schema v3). Logistics is after every holder of goods and may call
+ai, hr`** (schema v3). Logistics is after every holder of goods and may call
   `ManufacturingApi.withdraw`/`receiveInput` and `RetailApi.receive`. No M1 world has a logistics
   system, and RNG streams are name-based, so M1 hashes are unaffected by the reorder itself.
 - **Logistics is the only system that moves goods between holders or buys them from the NPC source.**

@@ -1,6 +1,9 @@
 # ADR-013: M1 restocks stores by direct transfer inside retail's `market` handler; logistics replaces the call in M2
 
-**Status:** Accepted (Milestone 1 design)
+**Status:** Accepted (Milestone 1 design). In M2 superseded by ADR-017: logistics replaces the direct
+transfer as planned, but restock policies become logistics supply rules (`store.set_restock_policy`
+is removed rather than extended) and `SYSTEM_ORDER` puts retail before logistics so that logistics
+may call `RetailApi.receive`.
 
 ## Context
 

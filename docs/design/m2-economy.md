@@ -13,15 +13,15 @@ price per product and an NPC source of last resort. Economy still holds no goods
 
 Breaking changes for callers:
 
-| M1                                                       | M2                                                                                   |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `g(price / referencePrice)`                              | utility in `price / anchor`, per segment, with quality and brand (section 6)         |
-| several clearings per day, `demandRemaining`             | exactly one clearing per `(market, product)` per day; `unservedToday`                |
-| `expectedCapture(market, product, price)`                | `previewCapture(market, product, offer)` against `demandToday`                       |
-| `Market.demand` authored per product                     | derived from `city.population × product.demandPerThousand`; `Market.demand` overrides |
-| `basePrice` = consumer anchor                            | `basePrice` = factory-gate anchor; consumer anchor = `× group.retailMarkup`          |
-| constant macro                                           | cycle, inflation, policy rate (section 4)                                            |
-| `commodity.purchased` event                              | retired (ADR-018); volumes are tallies                                               |
+| M1                                           | M2                                                                                    |
+| -------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `g(price / referencePrice)`                  | utility in `price / anchor`, per segment, with quality and brand (section 6)          |
+| several clearings per day, `demandRemaining` | exactly one clearing per `(market, product)` per day; `unservedToday`                 |
+| `expectedCapture(market, product, price)`    | `previewCapture(market, product, offer)` against `demandToday`                        |
+| `Market.demand` authored per product         | derived from `city.population × product.demandPerThousand`; `Market.demand` overrides |
+| `basePrice` = consumer anchor                | `basePrice` = factory-gate anchor; consumer anchor = `× group.retailMarkup`           |
+| constant macro                               | cycle, inflation, policy rate (section 4)                                             |
+| `commodity.purchased` event                  | retired (ADR-018); volumes are tallies                                                |
 
 Phases: `init` and **`macro`** only. Everything else is service calls made by retail (`market`) and
 logistics (`logistics`). The `economy` RNG sub-streams are `cycle` and `commodity/<productId>`.
@@ -48,7 +48,10 @@ interface ProductGroup {
   segmentAffinity: Record<SegmentId, number>; // >= 0, every segment present, at least one > 0
 }
 interface PricingTunables {
-  alpha: number; beta: number; kappa: number; maxCapture: number; // M1
+  alpha: number;
+  beta: number;
+  kappa: number;
+  maxCapture: number; // M1
   shareExponent: 1 | 2 | 3; // sigma
   spillover: number; //        [0, 1] share of unserved wants that tries another store
 }
@@ -56,19 +59,38 @@ interface MacroTunables {
   inflationAnnual: number; // M1 field, now the base rate
   policyRate: number; //      M1 field, now the neutral rate
   demandIndex: number; //     M1
-  cycle: { periodDays: number; phaseDays: number; amplitude: number; noiseRho: number; noiseSigma: number; noiseBound: number };
+  cycle: {
+    periodDays: number;
+    phaseDays: number;
+    amplitude: number;
+    noiseRho: number;
+    noiseSigma: number;
+    noiseBound: number;
+  };
   inflationBand: { cycleSensitivity: number; min: number; max: number };
-  monetary: { cycleSensitivity: number; inflationSensitivity: number; targetInflation: number; floor: number; ceiling: number; step: number };
+  monetary: {
+    cycleSensitivity: number;
+    inflationSensitivity: number;
+    targetInflation: number;
+    floor: number;
+    ceiling: number;
+    step: number;
+  };
 }
 interface CommoditySource {
-  product: ProductId; referenceDailyVolume: Quantity; alpha: number; kappa: number; // M1
+  product: ProductId;
+  referenceDailyVolume: Quantity;
+  alpha: number;
+  kappa: number; // M1
   shockRho: number; //         [0, 0.999]
   shockSigma: number; //       [0, 0.1]
   shockBound: number; //       [0, 0.5]
   cycleSensitivity: number; // [-1, 2]
 }
 interface WholesaleTunables {
-  alpha: number; beta: number; kappa: number; // as pricing, for the wholesale reference
+  alpha: number;
+  beta: number;
+  kappa: number; // as pricing, for the wholesale reference
   importPremium: number; // [1.05, 3]
   importQuality: number; // int 0..100, quality per unit of NPC goods
 }
@@ -90,6 +112,12 @@ Validation added to `assembleContentPack` (`cross_reference` unless noted):
   `K < 1/alpha + 1/beta − 1` (error). A pack where `K > (beta − alpha)² / (4 × alpha × beta)` is
   valid but `validate-data` prints a warning (damped ringing, section 10).
 - Every non-raw product has a `basePrice` and is covered by `wholesale`; every raw product has a source.
+- **Seeds must matter.** M1 draws nothing from the RNG, so every seed follows one trajectory. The
+  shipped pack (`data/`, checked by `validate-data`, an error) must have `cycle.noiseSigma > 0` and
+  `shockSigma > 0` for every commodity, large enough that seeds diverge visibly: `noiseSigma × D0 ≥ 1`
+  for at least one product market (demand differs within days) and
+  `shockSigma × basePrice ≥ 5` for at least one commodity (its price differs within a month). Test
+  fixtures may set both to 0 for exact arithmetic tests.
 
 Suggested values: segments `budget {1.4, 0.85, 0.3, 0.2}`, `mainstream {1.0, 1.0, 0.6, 0.5}`,
 `premium {0.6, 1.3, 1.2, 1.0}` (sensitivity, tolerance, quality, brand); pricing
@@ -104,16 +132,26 @@ commodities `shockRho 0.97, shockSigma 0.01, shockBound 0.2, cycleSensitivity 0.
 ```ts
 const PRICE_HISTORY_MONTHS = 24; // schema constant
 
-interface MacroSample { tick: number; priceIndex: number; policyRate: number; cycle: number }
+interface MacroSample {
+  tick: number;
+  priceIndex: number;
+  policyRate: number;
+  cycle: number;
+}
 interface MacroState {
-  priceIndex: number; policyRate: number; demandIndex: number; lastMonthApplied: number; // M1
+  priceIndex: number;
+  policyRate: number;
+  demandIndex: number;
+  lastMonthApplied: number; // M1
   cycle: number; //           1e-6 grid, within [1 - A - B, 1 + A + B]
   cycleNoise: number; //      |.| <= noiseBound
   inflationAnnual: number; // rate applied at the last month start
   history: MacroSample[]; //  month-end samples, oldest first, length <= PRICE_HISTORY_MONTHS
 }
 interface ProductMarketState {
-  level: number; imbalanceEma: number; referencePrice: Money; // M1
+  level: number;
+  imbalanceEma: number;
+  referencePrice: Money; // M1
   anchorPrice: Money; //      today's A, >= 1
   demandToday: Quantity; //   D: baseline demand at the anchor, all segments
   wantedToday: number; //     W: units consumers wanted at the offered prices (float, >= 0)
@@ -121,20 +159,41 @@ interface ProductMarketState {
   soldToday: Quantity;
   unservedToday: Quantity; // max(0, floor(W) - sold)
   clearedTick: number; //     tick of the last clearing, -1 = never
-  lastDemand: Quantity; lastWanted: number; lastOffered: number; lastSold: Quantity;
-  soldMonth: Quantity; soldLastMonth: Quantity; revenueMonth: Money; revenueLastMonth: Money;
+  lastDemand: Quantity;
+  lastWanted: number;
+  lastOffered: number;
+  lastSold: Quantity;
+  soldMonth: Quantity;
+  soldLastMonth: Quantity;
+  revenueMonth: Money;
+  revenueLastMonth: Money;
   history: Money[]; //        month-end referencePrice, oldest first, length <= PRICE_HISTORY_MONTHS
 }
-interface MarketState { id: MarketId; city: CityId; region: RegionId; products: Record<ProductId, ProductMarketState> }
+interface MarketState {
+  id: MarketId;
+  city: CityId;
+  region: RegionId;
+  products: Record<ProductId, ProductMarketState>;
+}
 interface CommodityState {
-  level: number; volumeEma: number; unitPrice: Money; purchasedToday: Quantity; lastPurchased: Quantity; // M1
+  level: number;
+  volumeEma: number;
+  unitPrice: Money;
+  purchasedToday: Quantity;
+  lastPurchased: Quantity; // M1
   shock: number; //   |.| <= shockBound
   history: Money[];
 }
 interface WholesaleState {
-  level: number; imbalanceEma: number; referencePrice: Money;
-  wantedToday: Quantity; listedToday: number; tradedToday: Quantity;
-  lastWanted: Quantity; lastListed: number; lastTraded: Quantity;
+  level: number;
+  imbalanceEma: number;
+  referencePrice: Money;
+  wantedToday: Quantity;
+  listedToday: number;
+  tradedToday: Quantity;
+  lastWanted: Quantity;
+  lastListed: number;
+  lastTraded: Quantity;
   history: Money[];
 }
 interface EconomyState {
@@ -149,6 +208,11 @@ interface EconomyState {
 `inflationAnnual = macro.inflationAnnual`, empty histories, `clearedTick −1`, `shock 0`, one
 `WholesaleState` per non-raw product at `level 1`. A `(market, product)` entry exists for every
 `consumer` product whose baseline `D0 > 0` (section 6.1). No RNG draw happens in `init`.
+
+**Lazy entries.** `restore` never calls `init`, and a migrated v2 state has no wholesale entries, so
+the `macro` phase begins by creating, in `sortedKeys` order and with exactly the `init` values, any
+`WholesaleState`, `CommodityState` or `ProductMarketState` that content implies and state lacks. On
+a world created by `init` this pass finds nothing.
 
 ## 4. Macro layer (phase `macro`, first; ticks >= 1)
 
@@ -292,15 +356,22 @@ through `recordWholesale`.
 
 ```ts
 interface MarketOffer {
-  sellerId: CompanyId; storeId: StoreId; productId: ProductId;
-  price: Money; quantity: Quantity;
+  sellerId: CompanyId;
+  storeId: StoreId;
+  productId: ProductId;
+  price: Money;
+  quantity: Quantity;
   quality: number; // 0..100, the shelf lot's average
   brand: number; //   0..1
   reach: number; //   > 0
 }
 interface MarketClearing {
-  sold: readonly Quantity[]; wanted: readonly number[];
-  referencePrice: Money; anchorPrice: Money; demand: Quantity; unserved: Quantity;
+  sold: readonly Quantity[];
+  wanted: readonly number[];
+  referencePrice: Money;
+  anchorPrice: Money;
+  demand: Quantity;
+  unserved: Quantity;
 }
 type PreviewOffer = Pick<MarketOffer, 'price' | 'quality' | 'brand'>;
 interface EconomyApi {
@@ -318,7 +389,11 @@ interface EconomyApi {
   importPrice(productId: ProductId): Money;
   quoteRaw(productId: ProductId, quantity: Quantity): RawQuote; // M1
   // writes (handle.slice())
-  clearConsumerMarket(marketId: MarketId, productId: ProductId, offers: readonly MarketOffer[]): MarketClearing; // phase market, retail
+  clearConsumerMarket(
+    marketId: MarketId,
+    productId: ProductId,
+    offers: readonly MarketOffer[],
+  ): MarketClearing; // phase market, retail
   buyRaw(buyerId: CompanyId, productId: ProductId, quantity: Quantity): RawQuote; //     phase logistics
   buyImport(buyerId: CompanyId, productId: ProductId, quantity: Quantity): RawQuote; //  phase logistics; unitPrice = importPrice
   recordWholesale(productId: ProductId, wanted: Quantity, listed: number, traded: Quantity): void; // adds to today's tallies
@@ -376,17 +451,21 @@ Content is read from the scenario each call.
 3. Commodity: level within `[1 − κ − B_c − cs, 1 + κ + B_c + cs]`; `|shock| ≤ shockBound`; `unitPrice ≥ 1`.
 4. Wholesale: level in band; `referencePrice ≥ 1`; tallies non-negative.
 5. **Economic sanity (invariant 7, sweep-level; thresholds are data in `packages/sim-tests`):**
-   - *Bounded volatility:* daily `|Δ referencePrice| / referencePrice ≤ 2ακ / (1 − κ) + max/12 + 2/referencePrice`
+   - _Bounded volatility:_ daily `|Δ referencePrice| / referencePrice ≤ 2ακ / (1 − κ) + max/12 + 2/referencePrice`
      for every product market, every tick (exact bound: level step, monthly anchor step, rounding);
      annualised standard deviation of daily
      changes of `level` ≤ 0.35 (consumer), ≤ 0.6 (commodity), per series over the run.
-   - *No runaway inflation:* invariant 1 on `priceIndex`, plus mean annual inflation within the band.
-   - *No permanent collapse:* every product market keeps `demandToday ≥ 1` whenever `D0 ≥ 10`; in
+   - _No runaway inflation:_ invariant 1 on `priceIndex`, plus mean annual inflation within the band.
+   - _No permanent collapse:_ every product market keeps `demandToday ≥ 1` whenever `D0 ≥ 10`; in
      sweeps with sellers, no product market that sold in year 2 has `soldLastMonth === 0` for 12
      consecutive months while `potentialDemand > 0` and at least one company is solvent; real
      consumer revenue (`Σ revenueLastMonth / priceIndex`) in the final year is at least half of year 2.
    - M2 has no AI: qa drives sweeps with scripted, command-only companies (a follower, an expander
      and an integrator; `packages/sim-tests`), ten seeds, ten years.
+   - _Seeds diverge:_ for any two distinct seeds of the sweep on the shipped pack, `macro.cycle`
+     differs at tick 1, some product market's `demandToday` differs by tick 10, some commodity
+     `unitPrice` differs by tick 60, and the final state hashes differ. A sweep in which two seeds
+     produce the same hash sequence fails.
 
 ## 13. Tests the owner must ship
 

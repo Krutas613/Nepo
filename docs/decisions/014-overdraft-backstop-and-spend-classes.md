@@ -35,6 +35,15 @@ Option (c), owned by finance.
 - qa invariant 3 becomes exact: after every tick, for every company, `cash < 0 ⇒ finance.credit[c].overdrawnSince !== null`,
   and `cash < −overdraftLimit ⇒ insolventSince !== null`. The sweep reports the count of
   `credit.insolvent` events as a metric.
-- Cash can go below `−overdraftLimit` by at most one day of non-discretionary postings; this is
-  accepted and visible.
+- **Corrected (M1 review).** This ADR originally claimed that cash can go below `−overdraftLimit`
+  by at most one day of non-discretionary postings. That is false: the limit only gates _scheduled
+  loan payments_ (they are missed instead); operating cost, overdraft interest and the month-end
+  settlement keep posting, so an idle insolvent company's cash falls without bound (a review run
+  reached 36 times the limit). In M1 and M2 `credit.insolvent` is a flag with no consequence and
+  **there is no bound**. The bound arrives with ADR-024 (M3): an entity insolvent for
+  `bankruptcyGraceDays` is liquidated, so cash can fall below the limit by at most `graceDays` of
+  non-discretionary postings plus the overdraft interest on them.
+- **Overdraft is debt (M1 review).** A negative balance on `1000` is bank borrowing even though it
+  sits on an asset account. Every credit measure uses
+  `debt = liabilities + max(0, −cash)` (`docs/design/finance.md` section 4), never `liabilities` alone.
 - Systems must classify each posting they make; the design docs list the class per posting.

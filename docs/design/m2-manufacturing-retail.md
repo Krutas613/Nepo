@@ -27,9 +27,21 @@ differs it wins. Companion ADRs: 017 (logistics moves goods), 020 (quality point
 
 ```ts
 const SITE_HISTORY_MONTHS = 12;
-interface SitePeriod { units: Quantity; revenue: Money; cost: Money; opex: Money }
-interface SiteStats { month: SitePeriod; history: SitePeriod[] } // closed months, oldest first, length <= 12
-interface LiquidationResult { proceeds: Money; loss: Money; units: Quantity }
+interface SitePeriod {
+  units: Quantity;
+  revenue: Money;
+  cost: Money;
+  opex: Money;
+}
+interface SiteStats {
+  month: SitePeriod;
+  history: SitePeriod[];
+} // closed months, oldest first, length <= 12
+interface LiquidationResult {
+  proceeds: Money;
+  loss: Money;
+  units: Quantity;
+}
 ```
 
 `SitePeriod` meaning per site kind: **store**: units sold, sales revenue, COGS, operating cost +
@@ -44,12 +56,36 @@ zeroes `month`, before any other work of its phase.
 ### 2.1 Content
 
 ```ts
-interface FacilityType { /* M1 fields */ inputStorageCapacity: Quantity; salvageFraction: number; cancelRefundFraction: number }
-interface Recipe { /* M1 fields */ baseQuality: number /* int 0..100 */; inputQualityWeight: number /* [0, 1] */; techTrack: TechTrackId | null }
-interface Region { id: RegionId; name: string; resources: ProductId[]; importLeadTicks: number /* int 0..30 */ }
-interface TechLevel { cost: Money; qualityBonus: number /* int 0..50 */; yieldPerMille: number /* int 0..500 */; laborDiscountPerMille: number /* int 0..500 */ } // bonuses are cumulative totals at this level
-interface TechTrack { id: TechTrackId; name: string; levels: TechLevel[] } // levels[0] is reached at level 1
-interface ProductionContent { techTracks: Record<TechTrackId, TechTrack> }
+interface FacilityType {
+  /* M1 fields */ inputStorageCapacity: Quantity;
+  salvageFraction: number;
+  cancelRefundFraction: number;
+}
+interface Recipe {
+  /* M1 fields */ baseQuality: number /* int 0..100 */;
+  inputQualityWeight: number /* [0, 1] */;
+  techTrack: TechTrackId | null;
+}
+interface Region {
+  id: RegionId;
+  name: string;
+  resources: ProductId[];
+  importLeadTicks: number; /* int 0..30 */
+}
+interface TechLevel {
+  cost: Money;
+  qualityBonus: number /* int 0..50 */;
+  yieldPerMille: number /* int 0..500 */;
+  laborDiscountPerMille: number; /* int 0..500 */
+} // bonuses are cumulative totals at this level
+interface TechTrack {
+  id: TechTrackId;
+  name: string;
+  levels: TechLevel[];
+} // levels[0] is reached at level 1
+interface ProductionContent {
+  techTracks: Record<TechTrackId, TechTrack>;
+}
 ```
 
 Recipe chains need no new mechanism: a recipe's inputs may be `raw` or `intermediate`, its outputs
@@ -64,10 +100,23 @@ acyclic; tech levels are non-decreasing in every bonus; **margin sanity** per re
 
 ```ts
 type StarvedReason = 'no_recipe' | 'off' | 'capacity' | 'storage_full' | 'no_inputs' | 'no_cash'; // no_cash: labour only
-interface WipBatch { /* M1 fields */ unitQuality: number /* int 0..100 */; yieldPerMille: number }
-interface Facility { /* M1 fields */ stats: SiteStats }
-interface ResearchTrackState { level: number; progress: Money; dailyBudget: Money }
-interface ProductionTally { produced: Quantity; consumed: Quantity; disposed: Quantity } // cumulative, per product
+interface WipBatch {
+  /* M1 fields */ unitQuality: number /* int 0..100 */;
+  yieldPerMille: number;
+}
+interface Facility {
+  /* M1 fields */ stats: SiteStats;
+}
+interface ResearchTrackState {
+  level: number;
+  progress: Money;
+  dailyBudget: Money;
+}
+interface ProductionTally {
+  produced: Quantity;
+  consumed: Quantity;
+  disposed: Quantity;
+} // cumulative, per product
 interface ManufacturingState {
   facilities: Record<FacilityId, Facility>;
   research: Record<CompanyId, Record<TechTrackId, ResearchTrackState>>; // keyed by group root
@@ -80,13 +129,13 @@ Technology belongs to the **group root**: every facility of the group uses
 
 ### 2.3 Commands (phase `apply`)
 
-| Type                      | Payload                                 | Rejections (in order; `{params}`)                                                                                                                                                  | Effect / event                                                                  |
-| ------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `facility.build`          | as M1                                   | as M1; `insufficient_cash {cost, cash}` uses `inflate(buildCost)`                                                                                                                  | as M1, capitalised at the indexed cost                                          |
-| `facility.set_recipe`     | as M1                                   | as M1, then `resource_unavailable {productId, regionId}` (a `farm`/`mine` recipe with a raw output not in the facility's `region.resources`)                                      | as M1 (zero lots for inputs and outputs)                                        |
-| `facility.set_production` | as M1                                   | as M1                                                                                                                                                                              | as M1                                                                           |
-| `facility.close`          | `{ facilityId }`                        | `unknown_facility`, `not_owner`                                                                                                                                                    | section 2.5; `facility.closed { facilityId, proceeds, loss, cancelled }`        |
-| `research.set_budget`     | `{ companyId, trackId, dailyBudget }`   | `not_owner`, `not_group_root`, `unknown_track`, `invalid_budget` (< 0), `track_complete`                                                                                           | set `dailyBudget` (creating the track state at level 0); `research.budget_set`  |
+| Type                      | Payload                               | Rejections (in order; `{params}`)                                                                                                            | Effect / event                                                                 |
+| ------------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `facility.build`          | as M1                                 | as M1; `insufficient_cash {cost, cash}` uses `inflate(buildCost)`                                                                            | as M1, capitalised at the indexed cost                                         |
+| `facility.set_recipe`     | as M1                                 | as M1, then `resource_unavailable {productId, regionId}` (a `farm`/`mine` recipe with a raw output not in the facility's `region.resources`) | as M1 (zero lots for inputs and outputs)                                       |
+| `facility.set_production` | as M1                                 | as M1                                                                                                                                        | as M1                                                                          |
+| `facility.close`          | `{ facilityId }`                      | `unknown_facility`, `not_owner`                                                                                                              | section 2.5; `facility.closed { facilityId, proceeds, loss, cancelled }`       |
+| `research.set_budget`     | `{ companyId, trackId, dailyBudget }` | `not_owner`, `not_group_root`, `unknown_track`, `invalid_budget` (< 0), `track_complete`                                                     | set `dailyBudget` (creating the track state at level 0); `research.budget_set` |
 
 ### 2.4 Phase `production`
 
@@ -140,8 +189,15 @@ later batches only.
 ### 2.6 Service
 
 ```ts
-interface Withdrawal { facilityId: FacilityId; productId: ProductId; quantity: Quantity; cost: Money; qualityPoints: number }
-type ReceiveInputErrorCode = 'unknown_facility' | 'not_operating' | 'not_an_input' | 'invalid_quantity' | 'over_capacity';
+interface Withdrawal {
+  facilityId: FacilityId;
+  productId: ProductId;
+  quantity: Quantity;
+  cost: Money;
+  qualityPoints: number;
+}
+type ReceiveInputErrorCode =
+  'unknown_facility' | 'not_operating' | 'not_an_input' | 'invalid_quantity' | 'over_capacity';
 interface ManufacturingApi {
   // reads
   facility(facilityId: FacilityId): DeepReadonly<Facility> | null;
@@ -152,8 +208,20 @@ interface ManufacturingApi {
   dailyInputNeed(facilityId: FacilityId, productId: ProductId): Quantity; // targetBatches × line.quantity
   techLevel(companyId: CompanyId, trackId: TechTrackId): number; // of the company's group root
   // writes
-  withdraw(ownerId: CompanyId, facilityId: FacilityId, productId: ProductId, quantity: Quantity, destinationAccount: AccountCode): Result<Withdrawal, WithdrawError>;
-  receiveInput(facilityId: FacilityId, productId: ProductId, quantity: Quantity, cost: Money, qualityPoints: number): Result<Quantity, { code: ReceiveInputErrorCode; message: string }>;
+  withdraw(
+    ownerId: CompanyId,
+    facilityId: FacilityId,
+    productId: ProductId,
+    quantity: Quantity,
+    destinationAccount: AccountCode,
+  ): Result<Withdrawal, WithdrawError>;
+  receiveInput(
+    facilityId: FacilityId,
+    productId: ProductId,
+    quantity: Quantity,
+    cost: Money,
+    qualityPoints: number,
+  ): Result<Quantity, { code: ReceiveInputErrorCode; message: string }>;
   liquidateOwner(ownerId: CompanyId): LiquidationResult; // M3: section 2.5 for every facility of the owner; removes its research
 }
 ```
@@ -167,17 +235,37 @@ points and adds to `stats.month` (`units`, `cost`, `revenue = mulMoney(economy.w
 ### 3.1 Content
 
 ```ts
-interface StoreFormat { /* M1 fields */ trafficWeight: number /* (0, 10] */; maxLines: number /* int >= 1 */; groups: ProductGroupId[] /* >= 1 */; salvageFraction: number; cancelRefundFraction: number }
-interface LocationTier { id: LocationTierId; name: string; reach: number /* (0, 5] */; buildCostFactor: number /* [0.5, 5] */; dailyRent: Money }
+interface StoreFormat {
+  /* M1 fields */ trafficWeight: number /* (0, 10] */;
+  maxLines: number /* int >= 1 */;
+  groups: ProductGroupId[] /* >= 1 */;
+  salvageFraction: number;
+  cancelRefundFraction: number;
+}
+interface LocationTier {
+  id: LocationTierId;
+  name: string;
+  reach: number /* (0, 5] */;
+  buildCostFactor: number /* [0.5, 5] */;
+  dailyRent: Money;
+}
 interface BrandTunables {
-  awarenessGain: number; awarenessDecay: number; loyaltyGain: number; loyaltyDecay: number; // (0, 1) per day
-  presenceWeight: number; marketingWeight: number; // >= 0, sum <= 1
+  awarenessGain: number;
+  awarenessDecay: number;
+  loyaltyGain: number;
+  loyaltyDecay: number; // (0, 1) per day
+  presenceWeight: number;
+  marketingWeight: number; // >= 0, sum <= 1
   presenceSaturation: number; //                       reach units at which presence is complete
   marketingHalfSaturationPerThousand: Money; //         daily spend per 1,000 inhabitants giving m = 0.5
   baseTrust: number; //                                 [0, 1]
-  valueQualityWeight: number; valuePriceWeight: number; // [0, 1]
+  valueQualityWeight: number;
+  valuePriceWeight: number; // [0, 1]
 }
-interface RetailContent { locationTiers: Record<LocationTierId, LocationTier>; brand: BrandTunables }
+interface RetailContent {
+  locationTiers: Record<LocationTierId, LocationTier>;
+  brand: BrandTunables;
+}
 ```
 
 `City.siteCapacity?: Record<LocationTierId, number>` limits stores of a tier in the city, all owners
@@ -188,13 +276,31 @@ decays `0.005`, weights `0.4 / 0.6`, `presenceSaturation 6`, `baseTrust 0.5`, va
 
 ```ts
 interface ShelfLine {
-  lot: InventoryLot; price: Money | null;
-  soldToday: Quantity; revenueToday: Money; unmetToday: Quantity; shrunk: Quantity; // M1
-  soldMonth: Quantity; soldLastMonth: Quantity; stockoutDaysMonth: number; stockoutDaysLastMonth: number;
+  lot: InventoryLot;
+  price: Money | null;
+  soldToday: Quantity;
+  revenueToday: Money;
+  unmetToday: Quantity;
+  shrunk: Quantity; // M1
+  soldMonth: Quantity;
+  soldLastMonth: Quantity;
+  stockoutDaysMonth: number;
+  stockoutDaysLastMonth: number;
 }
-interface Store { /* M1 fields minus `brand` */ locationTierId: LocationTierId; stats: SiteStats }
-interface BrandState { awareness: number; loyalty: number; dailyMarketing: Money } // both in [0, 1]
-interface RetailTally { sold: Quantity; shrunk: Quantity; disposed: Quantity }
+interface Store {
+  /* M1 fields minus `brand` */ locationTierId: LocationTierId;
+  stats: SiteStats;
+}
+interface BrandState {
+  awareness: number;
+  loyalty: number;
+  dailyMarketing: Money;
+} // both in [0, 1]
+interface RetailTally {
+  sold: Quantity;
+  shrunk: Quantity;
+  disposed: Quantity;
+}
 interface RetailState {
   stores: Record<StoreId, Store>;
   brands: Record<CompanyId, Record<MarketId, BrandState>>; // per legal entity that owns stores
@@ -207,13 +313,13 @@ record. `reach(store) = format.trafficWeight × tier.reach` (derived from conten
 
 ### 3.3 Commands (phase `apply`)
 
-| Type                  | Payload                                                  | Rejections (in order; `{params}`)                                                                                                                                         | Effect / event                                                                                    |
-| --------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `store.build`         | `{ companyId, storeFormatId, cityId, locationTierId }`   | `not_owner`, `unknown_store_format`, `unknown_city`, `no_market`, `unknown_location_tier`, `no_site_available {tier, limit}`, `insufficient_cash {cost, cash}`            | cost `= inflate(scaleMoney(buildCost, tier.buildCostFactor))`; creates the brand record if absent; `store.ordered` |
-| `store.set_price`     | as M1                                                    | as M1 with `category_not_allowed` covering category **or** group, then `too_many_lines {max}` when the line would be new                                                  | as M1 (creates the line: this is how a product is listed)                                         |
-| `store.delist`        | `{ storeId, productId }`                                 | `unknown_store`, `not_owner`, `no_shelf_line`                                                                                                                             | liquidate any stock on the line, delete the line; `store.delisted { storeId, productId, units, proceeds, loss }` |
-| `store.close`         | `{ storeId }`                                            | `unknown_store`, `not_owner`                                                                                                                                              | section 3.5; `store.closed { storeId, proceeds, loss, cancelled }`                                |
-| `brand.set_marketing` | `{ companyId, marketId, dailyBudget }`                   | `not_owner`, `unknown_market`, `invalid_budget` (< 0)                                                                                                                     | set `dailyMarketing` (creating the brand record); `brand.marketing_set`                           |
+| Type                  | Payload                                                | Rejections (in order; `{params}`)                                                                                                                              | Effect / event                                                                                                     |
+| --------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `store.build`         | `{ companyId, storeFormatId, cityId, locationTierId }` | `not_owner`, `unknown_store_format`, `unknown_city`, `no_market`, `unknown_location_tier`, `no_site_available {tier, limit}`, `insufficient_cash {cost, cash}` | cost `= inflate(scaleMoney(buildCost, tier.buildCostFactor))`; creates the brand record if absent; `store.ordered` |
+| `store.set_price`     | as M1                                                  | as M1 with `category_not_allowed` covering category **or** group, then `too_many_lines {max}` when the line would be new                                       | as M1 (creates the line: this is how a product is listed)                                                          |
+| `store.delist`        | `{ storeId, productId }`                               | `unknown_store`, `not_owner`, `no_shelf_line`                                                                                                                  | liquidate any stock on the line, delete the line; `store.delisted { storeId, productId, units, proceeds, loss }`   |
+| `store.close`         | `{ storeId }`                                          | `unknown_store`, `not_owner`                                                                                                                                   | section 3.5; `store.closed { storeId, proceeds, loss, cancelled }`                                                 |
+| `brand.set_marketing` | `{ companyId, marketId, dailyBudget }`                 | `not_owner`, `unknown_market`, `invalid_budget` (< 0)                                                                                                          | set `dailyMarketing` (creating the brand record); `brand.marketing_set`                                            |
 
 ### 3.4 Phase `market`
 
@@ -275,7 +381,14 @@ interface RetailApi {
   shelfRoom(storeId: StoreId, productId: ProductId): Quantity; // 0 unless operating and the line exists; shelfCapacity − Σ units
   brandStrength(companyId: CompanyId, marketId: MarketId): number;
   // writes
-  receive(storeId: StoreId, productId: ProductId, quantity: Quantity, cost: Money, qualityPoints: number, source: { kind: 'shipment'; id: string }): Result<Quantity, ReceiveError>;
+  receive(
+    storeId: StoreId,
+    productId: ProductId,
+    quantity: Quantity,
+    cost: Money,
+    qualityPoints: number,
+    source: { kind: 'shipment'; id: string },
+  ): Result<Quantity, ReceiveError>;
   liquidateOwner(ownerId: CompanyId): LiquidationResult; // M3: section 3.5 for every store of the owner; removes its brand records
 }
 ```

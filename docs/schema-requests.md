@@ -108,6 +108,39 @@ Only the `schema` agent edits `packages/sim/src/schema`. Every other agent reque
 - Consumers affected: which modules read/write this
 -->
 
+### REQ-005: Milestone 2 schema (consolidated), plus the M1 save-integrity follow-up
+
+- Requested by: architect (for economy, manufacturing, retail, logistics, accounting, finance,
+  engine, ui, content, qa)
+- Date: 2026-12-23
+- Type: **two parts.** (a) additive, no bump, land first: `Snapshot.scenarioHash?`,
+  `Snapshot.systems?`, three `SnapshotError` codes, `checkContentReferences(state, content)`
+  (`docs/design/schema-m2.md` section 0; ARCHITECTURE.md section 11). (b) breaking,
+  `SCHEMA_VERSION` 2 -> 3: everything else in `docs/design/schema-m2.md`.
+- Proposal (b): `LogisticsState` typed; `SYSTEM_ORDER` with retail before logistics (ADR-017);
+  `InventoryLot.qualityPoints` (ADR-020); `SiteStats`; slice changes of economy, manufacturing,
+  retail and accounting as specified in the M2 design docs; `Company.status/homeCity/scenarioIndex`;
+  content additions, every one with a neutral validator default so an M1 pack stays valid;
+  `assembleContentPack` returns `{ pack, warnings }`; 19 commands added, `store.set_restock_policy`
+  removed; flow events removed and `command.rejected.params` added (ADR-018); envelope fields
+  required; migration note v2 -> v3 in section 7 of the document.
+- Consumers affected: every sim module, ui (restock command, rejections, events), tools, sim-tests
+  (regression hashes regenerate once).
+- Also resolves REQ-003: architect recommends **decline** in favour of `City.segmentShares` and
+  `City.priceLevel` (schema-m2.md section 8).
+
+### REQ-006: Milestone 3 schema (consolidated)
+
+- Requested by: architect (for finance, ai-competitors, hr, engine, accounting, game-design, ui, qa)
+- Date: 2026-12-23
+- Type: breaking (`SCHEMA_VERSION` 3 -> 4). Not to start before REQ-005 has landed.
+- Proposal: everything in `docs/design/schema-m3.md`: `AiState` and `HrState` typed (no untyped
+  slice remains), finance equity/rating/offer types, AI, finance and HR content with defaults,
+  `Company.aiProfileId`, `Scenario.rules/features/goals` and `ScenarioCompany.aiProfileId`, 9
+  commands, 16 events, migration note v3 -> v4.
+- Consumers affected: finance, ai, hr, engine (`MIGRATIONS[3]`), accounting (chart rows), ui,
+  sim-tests, game-design (scenarios).
+
 ### REQ-003: optional income index on `City` (for demand segmentation)
 
 - Requested by: content (task brief: "one city (population, income index)")
