@@ -1,5 +1,4 @@
 /** Sweep runner: headless sim for N ticks per seed, invariants every tick, repeat-run hashing. */
-import { ACCOUNTS } from '@nepo/sim/accounting';
 import {
   DAYS_PER_YEAR,
   createWorld,
@@ -8,21 +7,28 @@ import {
   type AnySystem,
   type World,
 } from '@nepo/sim/engine';
-import type { Scenario } from '@nepo/sim/schema';
+import { InvariantError, type Scenario } from '@nepo/sim/schema';
+import { GoodsTracker } from './goods.js';
 import {
   compareHashSequences,
   isFirstTickAfterYearEnd,
   runInvariants,
   skippedInvariants,
   snapshotEquivalence,
+  type InvariantContext,
   type Violation,
 } from './invariants.js';
+import { MetricsCollector, type SeedMetrics } from './metrics.js';
 
 export interface SweepOptions {
   seeds: readonly number[];
   years: number;
   scenario: Scenario;
   systems: readonly AnySystem[];
+  /** Label in the result; defaults to the scenario id. */
+  name?: string;
+  /** Submits commands before each step; must be a pure function of the world. */
+  driver?: (world: World) => void;
   /** Hash every N ticks (1 = every tick). 0 disables hashing except the final hash. */
   hashEvery?: number;
   checkSliceOwnership?: boolean;
@@ -30,14 +36,6 @@ export interface SweepOptions {
   repeat?: boolean;
   /** Check snapshot/restore equivalence at the midpoint. Default true. */
   snapshotCheck?: boolean;
-}
-
-export interface SeedMetrics {
-  ticks: number;
-  totalCash: number;
-  journalEntries: number;
-  reports: number;
-  companies: number;
 }
 
 export interface SeedResult {
@@ -61,32 +59,24 @@ export interface SweepResult {
   pass: boolean;
 }
 
-export function metricsOf(world: World): SeedMetrics {
-  const acc = world.state.accounting;
-  let totalCash = 0;
-  let reports = 0;
-  const ids = Object.keys(acc.entities).sort();
-  for (const id of ids) {
-    const ledger = acc.entities[id as keyof typeof acc.entities];
-    if (ledger === undefined) continue;
-    totalCash += ledger.accounts[ACCOUNTS.CASH]?.balance ?? 0;
-    reports += ledger.reports.length;
-  }
-  return {
-    ticks: world.state.tick,
-    totalCash,
-    journalEntries: acc.journal.length,
-    reports,
-    companies: Object.keys(world.state.companies).length,
-  };
-}
-
 interface Pass {
   world: World;
   hashes: string[];
   violations: Violation[];
   skipped: { invariant: string; reason: string }[];
   yearEndChecks: number;
+  metrics: MetricsCollector;
+}
+
+function stepWith(world: World, opts: SweepOptions): void {
+  opts.driver?.(world);
+  step(world, { checkSliceOwnership: opts.checkSliceOwnership ?? false });
+}
+
+function thrown(seed: number, tick: number, label: string, error: unknown): Violation {
+  const code = error instanceof InvariantError ? `${error.code}: ` : '';
+  const message = error instanceof Error ? error.message : String(error);
+  return { invariant: 'step-threw', seed, tick, detail: `${label}: ${code}${message}` };
 }
 
 function onePass(
@@ -100,27 +90,41 @@ function onePass(
   const hashes: string[] = [];
   const violations: Violation[] = [];
   let skipped: { invariant: string; reason: string }[] = skippedInvariants();
-  const ctx = { seed };
+  const goods = new GoodsTracker();
+  const metrics = new MetricsCollector();
   let yearEndChecks = 0;
-  const check = (): void => {
+  const after = (): void => {
+    // One walk gives both the hash and the non-finite paths.
+    const report =
+      hashEvery > 0 && world.state.tick % hashEvery === 0
+        ? hashState(world.state, { collectNonFinite: true })
+        : null;
+    if (report !== null) hashes.push(report.hash ?? 'non-finite');
     if (!withInvariants) return;
+    goods.observe(world);
+    metrics.observe(world);
     if (isFirstTickAfterYearEnd(world)) yearEndChecks++;
+    const ctx: InvariantContext = { seed, goods };
+    if (report !== null) ctx.nonFinite = report.nonFinite;
     const run = runInvariants(world, ctx);
     violations.push(...run.violations);
     skipped = run.skipped;
   };
-  const record = (): void => {
-    if (hashEvery > 0 && world.state.tick % hashEvery === 0) hashes.push(hashState(world.state));
-  };
-  check();
-  record();
-  const stepOpts = { checkSliceOwnership: opts.checkSliceOwnership ?? false };
+  after();
   for (let i = 0; i < ticks; i++) {
-    step(world, stepOpts);
-    check();
-    record();
+    try {
+      stepWith(world, opts);
+    } catch (error) {
+      violations.push(thrown(seed, world.state.tick, 'step', error));
+      break;
+    }
+    after();
   }
-  return { world, hashes, violations, skipped, yearEndChecks };
+  return { world, hashes, violations, skipped, yearEndChecks, metrics };
+}
+
+function finalHashOf(world: World): string {
+  return hashState(world.state, { collectNonFinite: true }).hash ?? 'non-finite';
 }
 
 export function runSeed(seed: number, opts: SweepOptions): SeedResult {
@@ -129,11 +133,14 @@ export function runSeed(seed: number, opts: SweepOptions): SeedResult {
   const hashEvery = opts.hashEvery ?? 1;
   const first = onePass(seed, ticks, opts, true, hashEvery);
   const violations = [...first.violations];
-  const finalHash = hashState(first.world.state);
-  if (opts.repeat ?? true) {
+  const finalHash = finalHashOf(first.world);
+  // A world whose step threw cannot be repeated or snapshotted meaningfully.
+  const completed = first.world.state.tick === ticks;
+  if ((opts.repeat ?? true) && completed) {
     const second = onePass(seed, ticks, opts, false, hashEvery);
+    violations.push(...second.violations);
     violations.push(...compareHashSequences(first.hashes, second.hashes, seed, 'repeat-run'));
-    const h2 = hashState(second.world.state);
+    const h2 = finalHashOf(second.world);
     if (h2 !== finalHash) {
       violations.push({
         invariant: '6-hash-stability',
@@ -143,13 +150,25 @@ export function runSeed(seed: number, opts: SweepOptions): SeedResult {
       });
     }
   }
-  if (opts.snapshotCheck ?? true) {
+  if ((opts.snapshotCheck ?? true) && completed) {
     const mid = Math.floor(ticks / 2);
     const w = createWorld({ seed, scenario: opts.scenario, systems: opts.systems });
-    for (let i = 0; i < mid; i++) step(w);
-    violations.push(
-      ...snapshotEquivalence(w, opts.systems, ticks - mid, (x) => void step(x), seed),
-    );
+    try {
+      for (let i = 0; i < mid; i++) stepWith(w, opts);
+      violations.push(
+        ...snapshotEquivalence(
+          w,
+          opts.systems,
+          ticks - mid,
+          (x) => {
+            stepWith(x, opts);
+          },
+          seed,
+        ),
+      );
+    } catch (error) {
+      violations.push(thrown(seed, w.state.tick, 'snapshot-restore', error));
+    }
   }
   return {
     seed,
@@ -160,14 +179,14 @@ export function runSeed(seed: number, opts: SweepOptions): SeedResult {
     skipped: first.skipped,
     yearEndChecks: first.yearEndChecks,
     durationMs: performance.now() - t0,
-    metrics: metricsOf(first.world),
+    metrics: first.metrics.result(first.world),
   };
 }
 
 export function runSweep(opts: SweepOptions): SweepResult {
   const results = opts.seeds.map((s) => runSeed(s, opts));
   return {
-    scenario: opts.scenario.id,
+    scenario: opts.name ?? opts.scenario.id,
     years: opts.years,
     hashEvery: opts.hashEvery ?? 1,
     results,

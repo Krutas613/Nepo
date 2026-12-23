@@ -3,7 +3,8 @@
  * every active check has a corruption test in `invariants.test.ts`. Never weaken a check; when one
  * fails, route it to the owner named in `owner`.
  */
-import { balanceSheet, checkLedgerInvariants } from '@nepo/sim/accounting';
+import { ACCOUNTS, balanceSheet, checkLedgerInvariants } from '@nepo/sim/accounting';
+import { checkEconomyInvariants } from '@nepo/sim/economy';
 import {
   calendarFromTick,
   findNonFinite,
@@ -12,7 +13,18 @@ import {
   snapshot,
   type World,
 } from '@nepo/sim/engine';
-import type { AccountingState, CompanyId } from '@nepo/sim/schema';
+import { checkFinanceInvariants } from '@nepo/sim/finance';
+import { checkManufacturingInvariants, ppeByEntity } from '@nepo/sim/manufacturing';
+import { checkRetailInvariants, ppeOfStores } from '@nepo/sim/retail';
+import type {
+  AccountingState,
+  CompanyId,
+  FacilityId,
+  InventoryLot,
+  ProductId,
+  StoreId,
+} from '@nepo/sim/schema';
+import { goodsKey, type GoodsTracker, type Tally } from './goods.js';
 import type { AnySystem } from '@nepo/sim/engine';
 
 export interface Violation {
@@ -25,6 +37,10 @@ export interface Violation {
 
 export interface InvariantContext {
   seed: number;
+  /** Paths from a `hashState(..., { collectNonFinite: true })` walk of this tick, if one was done. */
+  nonFinite?: readonly string[];
+  /** Event tally since tick 0; enables the event-side half of `4-goods-conservation`. */
+  goods?: GoodsTracker;
 }
 
 export interface Invariant {
@@ -75,7 +91,8 @@ function sumByLead(
   for (const code of Object.keys(ledger.accounts).sort()) {
     const acct = ledger.accounts[code as keyof typeof ledger.accounts];
     if (acct === undefined) continue;
-    if (code.startsWith('1')) assets += acct.balance;
+    // Codes are `aNNNN` (schema v2): the first digit is the account type.
+    if (code.startsWith('a1')) assets += acct.balance;
     else rest += acct.balance;
   }
   return { assets, rest };
@@ -147,7 +164,7 @@ export const finiteInvariant: Invariant = {
   owner: 'the system owning the offending slice (path in detail)',
   applicable: () => true,
   check(world, ctx) {
-    return findNonFinite(world.state).map((path) =>
+    return (ctx.nonFinite ?? findNonFinite(world.state)).map((path) =>
       violation(this.id, ctx, world, `non-finite value at ${path}`),
     );
   },
@@ -178,7 +195,7 @@ export const yearEndCloseInvariant: Invariant = {
       const ledger = acc.entities[entityId];
       if (ledger === undefined) continue;
       for (const code of Object.keys(ledger.accounts).sort()) {
-        if (!/^[4-7]/.test(code)) continue;
+        if (!/^a[4-7]/.test(code)) continue;
         const bal = ledger.accounts[code as keyof typeof ledger.accounts]?.balance ?? 0;
         if (bal !== 0) {
           out.push(
@@ -197,6 +214,274 @@ export const yearEndCloseInvariant: Invariant = {
   },
 };
 
+function sorted<T>(record: Readonly<Record<string, T>>): [string, T][] {
+  return Object.keys(record)
+    .sort()
+    .map((k) => [k, record[k] as T]);
+}
+
+interface LotRef {
+  where: string;
+  holder: string;
+  product: string;
+  lot: InventoryLot;
+}
+
+function lotsOf(world: World): { inputs: LotRef[]; outputs: LotRef[]; shelves: LotRef[] } {
+  const inputs: LotRef[] = [];
+  const outputs: LotRef[] = [];
+  const shelves: LotRef[] = [];
+  for (const [id, f] of sorted(world.state.manufacturing.facilities)) {
+    for (const [p, lot] of sorted(f.inputs)) {
+      inputs.push({ where: `${id} inputs[${p}]`, holder: id, product: p, lot });
+    }
+    for (const [p, lot] of sorted(f.outputs)) {
+      outputs.push({ where: `${id} outputs[${p}]`, holder: id, product: p, lot });
+    }
+  }
+  for (const [id, s] of sorted(world.state.retail.stores)) {
+    for (const [p, line] of sorted(s.shelves)) {
+      shelves.push({ where: `${id} shelves[${p}]`, holder: id, product: p, lot: line.lot });
+    }
+  }
+  return { inputs, outputs, shelves };
+}
+
+/** Check 3: no negative quantity anywhere; cash < 0 only with an overdrawn credit record. */
+export const negativeQuantityInvariant: Invariant = {
+  id: '3-non-negative',
+  title: 'No negative quantity; cash < 0 only when the credit record says overdrawn',
+  owner: 'manufacturing | retail | economy (by entity); finance for cash',
+  applicable: () => true,
+  check(world, ctx) {
+    const out: Violation[] = [];
+    const neg = (entity: string, what: string, n: number): void => {
+      if (!(n >= 0)) out.push(violation(this.id, ctx, world, `${what} is ${n}`, entity));
+    };
+    const { inputs, outputs, shelves } = lotsOf(world);
+    for (const r of [...inputs, ...outputs, ...shelves]) {
+      neg(r.holder, `${r.where}.quantity`, r.lot.quantity);
+      neg(r.holder, `${r.where}.received`, r.lot.received);
+      neg(r.holder, `${r.where}.issued`, r.lot.issued);
+    }
+    for (const [id, f] of sorted(world.state.manufacturing.facilities)) {
+      neg(id, 'targetBatches', f.targetBatches);
+      f.wip.forEach((b, i) => {
+        neg(id, `wip[${i}].batches`, b.batches);
+      });
+    }
+    for (const [id, s] of sorted(world.state.retail.stores)) {
+      for (const [p, line] of sorted(s.shelves)) {
+        neg(id, `shelves[${p}].soldToday`, line.soldToday);
+        neg(id, `shelves[${p}].unmetToday`, line.unmetToday);
+        neg(id, `shelves[${p}].shrunk`, line.shrunk);
+        neg(id, `shelves[${p}].restock.targetStock`, line.restock.targetStock);
+      }
+    }
+    for (const [mid, m] of sorted(world.state.economy.markets)) {
+      for (const [p, pm] of sorted(m.products)) {
+        neg(`${mid}/${p}`, 'demandToday', pm.demandToday);
+        neg(`${mid}/${p}`, 'demandRemaining', pm.demandRemaining);
+        neg(`${mid}/${p}`, 'soldToday', pm.soldToday);
+        neg(`${mid}/${p}`, 'offeredToday', pm.offeredToday);
+      }
+    }
+    for (const [p, c] of sorted(world.state.economy.commodities)) {
+      neg(p, 'purchasedToday', c.purchasedToday);
+    }
+    for (const [id, ledger] of sorted(world.state.accounting.entities)) {
+      const cash = ledger.accounts[ACCOUNTS.CASH]?.balance ?? 0;
+      const credit = world.state.finance.credit[id as CompanyId];
+      if (cash < 0 && (credit === undefined || credit.overdrawnSince === null)) {
+        out.push(
+          violation(this.id, ctx, world, `cash ${cash} < 0 without an overdrawn credit record`, id),
+        );
+      }
+    }
+    return out;
+  },
+};
+
+/**
+ * Check 4: goods conservation. State side: `received - issued === quantity` per lot, and per
+ * (owner, product) units withdrawn from factories === units received on shelves (M1 has no transit).
+ * Event side (needs `ctx.goods`): the lot counters equal the movements reported since tick 0, i.e.
+ * produced - withdrawn === factory on-hand; received - sold - shrinkage === shelf on-hand.
+ */
+export const goodsConservationInvariant: Invariant = {
+  id: '4-goods-conservation',
+  title: 'Goods conserved: purchase, production, withdrawal, shelf, sale, shrinkage',
+  owner: 'packages/sim/src/manufacturing | packages/sim/src/retail (entity in detail)',
+  applicable: () => true,
+  check(world, ctx) {
+    const out: Violation[] = [];
+    const bad = (entity: string, detail: string): void => {
+      out.push(violation(this.id, ctx, world, detail, entity));
+    };
+    const { inputs, outputs, shelves } = lotsOf(world);
+    for (const r of [...inputs, ...outputs, ...shelves]) {
+      if (r.lot.received - r.lot.issued !== r.lot.quantity) {
+        bad(
+          r.holder,
+          `${r.where}: received ${r.lot.received} - issued ${r.lot.issued} !== quantity ${r.lot.quantity}`,
+        );
+      }
+    }
+
+    const plantOwner = (r: LotRef): string =>
+      world.state.manufacturing.facilities[r.holder as FacilityId]?.ownerId ?? '?';
+    const storeOwner = (r: LotRef): string =>
+      world.state.retail.stores[r.holder as StoreId]?.ownerId ?? '?';
+    const transfer = new Map<string, { out: number; in: number }>();
+    const flow = (owner: string, product: string): { out: number; in: number } => {
+      const key = goodsKey(owner, product);
+      let row = transfer.get(key);
+      if (row === undefined) transfer.set(key, (row = { out: 0, in: 0 }));
+      return row;
+    };
+    for (const r of outputs) flow(plantOwner(r), r.product).out += r.lot.issued;
+    for (const r of shelves) flow(storeOwner(r), r.product).in += r.lot.received;
+    for (const key of [...transfer.keys()].sort()) {
+      const row = transfer.get(key);
+      if (row !== undefined && row.out !== row.in) {
+        bad(key, `withdrawn from factories ${row.out} !== received on shelves ${row.in}`);
+      }
+    }
+
+    const goods = ctx.goods;
+    if (goods === undefined) return out;
+    const match = (
+      refs: readonly LotRef[],
+      tally: Tally,
+      counter: (r: LotRef) => number,
+      what: string,
+    ): void => {
+      const seen = new Set<string>();
+      for (const r of refs) {
+        const key = goodsKey(r.holder, r.product);
+        seen.add(key);
+        const expected = tally.get(key) ?? 0;
+        if (counter(r) !== expected) {
+          bad(r.holder, `${r.where}: ${what}: counter ${counter(r)} !== events ${expected}`);
+        }
+      }
+      for (const key of [...tally.keys()].sort()) {
+        if (!seen.has(key) && (tally.get(key) ?? 0) !== 0) {
+          bad(key, `${what}: events report ${tally.get(key)} units but no lot holds them`);
+        }
+      }
+    };
+    match(outputs, goods.produced, (r) => r.lot.received, 'produced');
+    match(outputs, goods.withdrawn, (r) => r.lot.issued, 'withdrawn');
+    match(shelves, goods.received, (r) => r.lot.received, 'received');
+    const shrunk = (r: LotRef): number =>
+      world.state.retail.stores[r.holder as StoreId]?.shelves[r.product as ProductId]?.shrunk ?? 0;
+    match(shelves, goods.sold, (r) => r.lot.issued - shrunk(r), 'sold (issued - shrunk)');
+
+    // Raw inputs are per facility in state but per company in `commodity.purchased`.
+    const bought = new Map<string, number>();
+    for (const r of inputs) {
+      const key = goodsKey(plantOwner(r), r.product);
+      bought.set(key, (bought.get(key) ?? 0) + r.lot.received);
+    }
+    for (const key of [...new Set([...bought.keys(), ...goods.bought.keys()])].sort()) {
+      const a = bought.get(key) ?? 0;
+      const b = goods.bought.get(key) ?? 0;
+      if (a !== b) bad(key, `raw inputs received ${a} !== purchased ${b}`);
+    }
+    return out;
+  },
+};
+
+/** Check 9: PP&E records of facilities and stores equal a1500 / a1590 per entity. */
+export const ppeInvariant: Invariant = {
+  id: '9-ppe',
+  title: 'PP&E: Σ facility + store cost === a1500; Σ accumulated depreciation === -a1590',
+  owner: 'packages/sim/src/manufacturing | packages/sim/src/retail | packages/sim/src/accounting',
+  applicable: () => true,
+  check(world, ctx) {
+    const out: Violation[] = [];
+    const plants = ppeByEntity(world.state.manufacturing);
+    const ledgers = world.state.accounting.entities;
+    const owners = new Set<string>(Object.keys(ledgers));
+    for (const id of Object.keys(plants)) owners.add(id);
+    for (const s of Object.values(world.state.retail.stores)) owners.add(s.ownerId);
+    for (const id of [...owners].sort() as CompanyId[]) {
+      const stores = ppeOfStores(world.state, id);
+      const cost = (plants[id]?.cost ?? 0) + stores.cost;
+      const accumulated =
+        (plants[id]?.accumulatedDepreciation ?? 0) + stores.accumulatedDepreciation;
+      const gl = ledgers[id]?.accounts;
+      const glCost = gl?.[ACCOUNTS.PPE]?.balance ?? 0;
+      const glAccum = 0 - (gl?.[ACCOUNTS.ACCUM_DEPRECIATION]?.balance ?? 0);
+      if (cost !== glCost) {
+        out.push(violation(this.id, ctx, world, `Σ cost ${cost} !== a1500 ${glCost}`, id));
+      }
+      if (accumulated !== glAccum) {
+        out.push(
+          violation(this.id, ctx, world, `Σ accumulated ${accumulated} !== -a1590 ${glAccum}`, id),
+        );
+      }
+    }
+    return out;
+  },
+};
+
+interface DomainViolation {
+  code: string;
+  message: string;
+  facilityId?: string;
+  storeId?: string;
+  loanId?: string;
+  marketId?: string;
+  productId?: string;
+  companyId?: string;
+  ownerId?: string;
+  entityId?: string;
+}
+
+/** Wraps a domain module's exported checker; the entity is the first id the violation names. */
+function domain(name: string, run: (world: World) => readonly DomainViolation[]): Invariant {
+  const id = `d-${name}`;
+  return {
+    id,
+    title: `check${name[0]?.toUpperCase()}${name.slice(1)}Invariants`,
+    owner: `packages/sim/src/${name}`,
+    applicable: () => true,
+    check(world, ctx) {
+      return run(world).map((v) =>
+        violation(
+          id,
+          ctx,
+          world,
+          `${v.code}: ${v.message}`,
+          v.facilityId ??
+            v.storeId ??
+            v.loanId ??
+            v.entityId ??
+            v.companyId ??
+            v.ownerId ??
+            v.marketId ??
+            v.productId,
+        ),
+      );
+    },
+  };
+}
+
+export const economyDomainInvariant = domain('economy', (w) =>
+  checkEconomyInvariants(w.state, w.scenario.content),
+);
+export const manufacturingDomainInvariant = domain('manufacturing', (w) =>
+  checkManufacturingInvariants(w.state, w.scenario.content),
+);
+export const retailDomainInvariant = domain('retail', (w) =>
+  checkRetailInvariants(w.state, w.scenario.content),
+);
+export const financeDomainInvariant = domain('finance', (w) =>
+  checkFinanceInvariants(w.state, w.scenario.content),
+);
+
 function stub(id: string, title: string, until: string): Invariant {
   return {
     id,
@@ -208,16 +493,6 @@ function stub(id: string, title: string, until: string): Invariant {
   };
 }
 
-export const negativeQuantityInvariant = stub(
-  '3-non-negative',
-  'No negative Quantity; no negative cash without credit',
-  'M1 (inventory and credit facilities do not exist yet)',
-);
-export const goodsConservationInvariant = stub(
-  '4-goods-conservation',
-  'Goods conserved across production, transit and sales',
-  'M1/M2 (manufacturing, logistics, retail checkers)',
-);
 export const economicSanityInvariant = stub(
   '7-economic-sanity',
   'Bounded price volatility, no permanent collapse, no runaway inflation',
@@ -235,6 +510,11 @@ export const INVARIANTS: readonly Invariant[] = [
   finiteInvariant,
   economicSanityInvariant,
   yearEndCloseInvariant,
+  ppeInvariant,
+  economyDomainInvariant,
+  manufacturingDomainInvariant,
+  retailDomainInvariant,
+  financeDomainInvariant,
 ];
 
 export interface InvariantRun {
@@ -259,7 +539,7 @@ export function runInvariants(
   return { violations, skipped };
 }
 
-/** Ids of the skipped stubs (constant for M0). */
+/** Ids of the skipped stubs. */
 export function skippedInvariants(): { invariant: string; reason: string }[] {
   return INVARIANTS.filter((i) => i.skipReason !== undefined).map((i) => ({
     invariant: i.id,

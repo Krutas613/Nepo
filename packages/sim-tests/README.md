@@ -1,82 +1,109 @@
 # @nepo/sim-tests
 
 Headless sweeps, the invariant suite, property tests and regression snapshots for the Nepo sim.
-Owned by the `qa` agent. Node-only: it may use `performance.now`, `node:fs` etc.
+Owned by the `qa` agent. Node-only: it may use `performance.now`, `node:fs` etc. It depends only on
+`@nepo/sim`.
 
 ## Running the sweep
 
 ```
-pnpm sweep -- --seeds 5 --years 5
+pnpm sweep -- --seeds 5 --years 5 --scenario human
 ```
 
-| Flag                  | Meaning                                                                                          |
-| --------------------- | ------------------------------------------------------------------------------------------------ |
-| `--seeds N` / `a,b,c` | `N` seeds `1..N`, or an explicit comma list. Default `5`.                                        |
-| `--years N`           | Simulated years (360 ticks each). Default `5`.                                                   |
-| `--scenario`          | `smoke` (default) or `empty`. Systems are always `[accountingSystem]` at M0.                     |
-| `--hash-every N`      | Hash state every N ticks (default `1`; `0` = final hash only).                                   |
-| `--check-ownership`   | Enable the engine's slice-ownership check on every step (slower).                                |
-| `--no-repeat`         | Skip the second run per seed (the repeat-run hash comparison is on by default).                  |
-| `--json <path>`       | Write the full result as JSON.                                                                   |
-| `--update-snapshots`  | Rewrite `src/regression/hashes.json` (only for `--scenario smoke --years 5`, and only if clean). |
+| Flag                   | Meaning                                                                                   |
+| ---------------------- | ----------------------------------------------------------------------------------------- |
+| `--seeds N` / `a,b,c`  | `N` seeds `1..N`, or an explicit comma list. Default `5`.                                 |
+| `--years N`            | Simulated years (360 ticks each). Default `5`.                                            |
+| `--scenario`           | `smoke` (default), `empty`, `vertical` or `human`.                                        |
+| `--data`               | `vertical`/`human` only: use the real `data/` pack instead of the schema fixture.         |
+| `--scenario-file path` | With `--data`. Default `data/scenarios/vertical_slice.json`.                              |
+| `--hash-every N`       | Hash state every N ticks (default `1`; `0` = final hash only).                            |
+| `--check-ownership`    | Enable the engine's slice-ownership check on every step (slower).                         |
+| `--no-repeat`          | Skip the second run per seed (the repeat-run hash comparison is on by default).           |
+| `--json <path>`        | Write the full result, including metrics, as JSON.                                        |
+| `--update-snapshots`   | Rewrite that scenario's hashes (`smoke`/`vertical`/`human`, 5 years, no `--data`, clean). |
 
 Per seed the sweep: (1) runs the world with every active invariant checked after init and after every
-tick, hashing as configured; (2) runs it again and compares the hash sequences (and final hash);
-(3) snapshots at the midpoint through JSON text, restores, and compares hashes tick by tick.
-Exit code is 1 on any violation or hash mismatch, and the last line is `PASS` or `FAIL`.
-Cost is about 20 s per seed for 5 years with per-tick hashing.
+tick, hashing as configured; (2) runs it again and compares the hash sequences and final hash;
+(3) snapshots at the midpoint through JSON text, restores, and compares hashes tick by tick. A step
+that throws is reported as `step-threw`. Exit code is 1 on any violation, and the last line is `PASS`
+or `FAIL`.
 
-Output: one table row per seed (`seed ticks final-hash cash entries reports ms violations`), the list of
-SKIPPED invariants, one `VIOLATION seed= tick= <invariant> entity=: detail` line per violation (first 20
-per seed), then PASS/FAIL.
+Cost per seed for 5 years with per-tick hashing: about 2 s (`smoke`), 50 s (`human`). Hashing and the
+ledger check walk the whole journal every tick, and journal retention is deferred, so cost grows
+quadratically with simulated time. If a longer or busier sweep becomes too slow, a relaxation
+(`--hash-every 30`) is an option to propose, not the default.
+
+## Scenarios
+
+| Name       | World                     | Systems              | Commands           |
+| ---------- | ------------------------- | -------------------- | ------------------ |
+| `smoke`    | `SMOKE_SCENARIO`          | `[accountingSystem]` | none               |
+| `empty`    | `EMPTY_SCENARIO`          | `[accountingSystem]` | none               |
+| `vertical` | `VERTICAL_SLICE_SCENARIO` | `DEFAULT_SYSTEMS`    | none               |
+| `human`    | `VERTICAL_SLICE_SCENARIO` | `DEFAULT_SYSTEMS`    | `src/human-run.ts` |
+
+`src/human-run.ts` is the scripted human run of `docs/design/player-flow.md`; its header lists the
+commands by day. It is a pure function of the world, so it continues identically after a restore.
+It reads ids and costs from the content pack, so it also runs on `--data`.
 
 ## Invariants (ARCHITECTURE.md section 13)
 
-| Id                     | Check                                                                                                                    | Status                              |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------- |
-| `1-ledger`             | Per-entity Σ balance === 0; every entry balanced (`checkLedgerInvariants`)                                               | active                              |
-| `2-balance-sheet`      | A = L + E (balance-sheet helper and raw balances); `netChange === closing - opening` and report identity on every report | active                              |
-| `3-non-negative`       | No negative quantities; no negative cash without credit                                                                  | stubbed, until M1 (reports SKIPPED) |
-| `4-goods-conservation` | Goods conserved across production, transit, sales                                                                        | stubbed, until M1/M2                |
-| `5-finite`             | `findNonFinite(state)` is empty                                                                                          | active                              |
-| `6-hash-stability`     | Identical hash sequence across repeat runs; snapshot/restore equivalence                                                 | active (sweep + tests)              |
-| `7-economic-sanity`    | Bounded volatility, no collapse, no runaway inflation                                                                    | stubbed, until M2                   |
-| `8-year-end-close`     | On the first tick after a year end (from `calendarFromTick`), every 4xxx-7xxx account in every entity is 0               | active                              |
+| Id                     | Check                                                                                                 | Status                       |
+| ---------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `1-ledger`             | Per-entity Σ balance === 0; every entry balanced (`checkLedgerInvariants`)                            | active                       |
+| `2-balance-sheet`      | A = L + E (helper and raw balances); `netChange === closing - opening` and identity on every report   | active                       |
+| `3-non-negative`       | No negative quantity (lots, shelves, WIP, tallies); cash < 0 only if the credit record says overdrawn | active                       |
+| `4-goods-conservation` | `received - issued === quantity` per lot; withdrawn === received on shelves; lot counters === events  | active (no transit until M2) |
+| `5-finite`             | No `NaN`, `Infinity` or `-0` (same walk as the tick's hash)                                           | active                       |
+| `6-hash-stability`     | Identical hash sequence across repeat runs; snapshot/restore equivalence                              | active                       |
+| `7-economic-sanity`    | Bounded volatility, no collapse, no runaway inflation                                                 | stubbed until M2             |
+| `8-year-end-close`     | On the first tick after a year end, every 4xxx-7xxx account is 0                                      | active                       |
+| `9-ppe`                | Σ facility + store cost === a1500; Σ accumulated depreciation === -a1590, per entity                  | active                       |
+| `d-economy`            | `checkEconomyInvariants` (price level bands, demand and tally bounds)                                 | active                       |
+| `d-manufacturing`      | `checkManufacturingInvariants` (lots, capacity, storage, a1200/a1205/a1210)                           | active                       |
+| `d-retail`             | `checkRetailInvariants` (shelves, capacity, a1230)                                                    | active                       |
+| `d-finance`            | `checkFinanceInvariants` (a2500, a2100, loans, credit flags)                                          | active                       |
 
 Stubs are reported as SKIPPED, never green. Invariants must never be weakened or deleted to make a
-run pass: a failure is routed to the owner of the offending slice (the `owner` field of the
-invariant; `1`/`2`/`8` are `packages/sim/src/accounting`, `5` is whichever system owns the path in the detail).
+run pass: a failure is routed to the `owner` of the invariant and the entity in the violation.
 
-## `--json` output shape (for qa-triage)
+The event side of `4-goods-conservation` (`src/goods.ts`) tallies `production.completed`,
+`commodity.purchased`, `store.restocked` and `store.sold` from tick 0, so it runs in sweeps and tests
+that observe every tick, not on an arbitrary restored world.
 
-```
-{ scenario, years, hashEvery, pass,
-  results: [{ seed, ticks, finalHash, hashes: string[], durationMs,
-              metrics: { ticks, totalCash, journalEntries, reports, companies },
-              yearEndChecks,
-              skipped: [{ invariant, reason }],
-              violations: [{ invariant, seed, tick, entity?, detail }] }] }
-```
+## Metrics
 
-To reproduce a violation: `pnpm sweep -- --seeds <seed> --years <ceil(tick/360)> --scenario <scenario>`.
+Per seed (`metrics` in `--json`; printed for worlds with `DEFAULT_SYSTEMS`):
+
+- `referencePrice`, `priceLevel` per market/product and `commodityPrice`: min, max, last,
+  `volatility` = standard deviation of the daily log change.
+- `utilisation`: batches started / capacity over operating facility-days.
+- `unitsSold`: total, mean per day with an operating store, best day.
+- `cash` per company: start, min (and its tick), max, last, loan debt.
+- `events`: counts by type; rejections and production starvation also by code.
+- `payback`: first tick at which the player's cumulative operating cash flow (cash change excluding
+  capex and loan principal) reaches cumulative capex, with the month counted from tick 0.
+- `totalCash`, `journalEntries`, `reports`, `companies`.
 
 ## Tests
 
-`pnpm --filter @nepo/sim-tests test` (about 100 s): exit criteria (5 seeds x 5 years, smoke and empty),
-snapshot equivalence (400 then 1800 ticks), slice ownership (1 seed x 1 year), corruption tests proving
-every active invariant can fail, a fast-check determinism property, and the regression snapshot.
+`pnpm --filter @nepo/sim-tests test`: exit criteria (5 seeds x 5 years on `smoke`, `empty`, `smoke`
+with `DEFAULT_SYSTEMS`, `vertical`, `human`), the scripted human run's M1 assertions, snapshot
+equivalence, slice ownership, corruption tests proving the invariants can fail, fast-check
+determinism properties, a one-year `--data` check and the regression snapshot.
 
 ## Regression hashes
 
-`src/regression/hashes.json` holds the final state hash per seed (1..5, 5 years, `SMOKE_SCENARIO`,
-`[accountingSystem]`). A changed hash means observable sim behaviour changed. That is sometimes
-intended (new state, new entries) but must be a deliberate, reviewed update: explain the cause in the
-PR, then run `pnpm sweep -- --seeds 5 --years 5 --update-snapshots` (or `UPDATE_SNAPSHOTS=1 pnpm --filter
-@nepo/sim-tests test regression`). Never update it to silence an unexplained change.
+`src/regression/hashes.json` holds the final state hash per scenario (`smoke`, `vertical`, `human`)
+and seed (1..5, 5 years). A changed hash means observable sim behaviour changed. That is sometimes
+intended, but it must be a deliberate, reviewed update: state the cause, then run
+`pnpm sweep -- --seeds 5 --years 5 --scenario <name> --update-snapshots` (or `UPDATE_SNAPSHOTS=1 pnpm
+--filter @nepo/sim-tests test regression`). Never update it to silence an unexplained change.
 
-## Snapshots and test systems
+| Update | Cause                                                                                           |
+| ------ | ----------------------------------------------------------------------------------------------- |
+| M1     | REQ-002: schema v2 (typed slices, `aNNNN` codes) changed every hash. Added `vertical`, `human`. |
 
-`restore(input, systems, { migrations? })`: snapshots carry their own `scenario`, so there is no
-`scenario` option. Test systems may be registered under any `SystemId` except `core`; untyped slices
-hold plain JSON and round-trip through `snapshot`/`restore`. `close` is reserved for the accounting
-system (ADR-009): any other system registering it throws `InvariantError('systems.close_reserved')`.
+The content of the schema fixtures is part of the `vertical` and `human` hashes, so a change to
+`M1_CONTENT_PACK` also moves them. `data/` does not (`--data` runs are never snapshotted).
