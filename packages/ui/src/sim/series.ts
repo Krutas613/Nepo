@@ -27,3 +27,10 @@ export class SeriesBuffer {
     this.points = [];
   }
 }
+
+/** Change over the last `days` days, or `null` while the series does not reach that far back. */
+export function changeOver(points: readonly SeriesPoint[], days: number): number | null {
+  const last = points[points.length - 1];
+  const past = points[points.length - 1 - days];
+  return last === undefined || past === undefined ? null : last.value - past.value;
+}

@@ -1,37 +1,79 @@
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { Button, Dialog } from '../components/index.js';
 import { useGameStore, useSelector } from '../sim/hooks.js';
 import {
   deleteSave,
   listSaves,
   normalizeSlotName,
-  writeSave,
+  saveErrorText,
+  STORE_UNAVAILABLE_TEXT,
   type SaveMeta,
 } from '../sim/saves.js';
 import { downloadText } from '../util/download.js';
+import { useRecoveryExport } from './useRecoveryExport.js';
 
 export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): ReactElement {
   const store = useGameStore();
   const tick = useSelector((v) => v.tick);
   const seed = useSelector((v) => v.seed);
+  const gameId = useSelector((v) => v.gameId);
   const poisoned = useSelector((v) => v.poisoned);
-  const lastGood = useSelector((v) => v.lastGood);
+  const recovery = useRecoveryExport();
   const [slot, setSlot] = useState('quicksave');
   const [message, setMessage] = useState<{ tone: 'pos' | 'neg'; text: string } | null>(null);
-  const [saves, setSaves] = useState<SaveMeta[]>(() =>
-    store.storage === null ? [] : listSaves(store.storage),
-  );
+  const [saves, setSaves] = useState<SaveMeta[]>([]);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  // A ref as well as state: a second click can arrive before the buttons re-render.
+  const running = useRef(false);
+  /** Changes whenever the dialog opens or closes, so a late result is not shown or acted on. */
+  const session = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
-  const hash = props.open && poisoned === null ? store.stateHash() : null;
+  // Hashing the whole state is costly: once per opening, not on every render.
+  const hashed = useMemo(
+    () =>
+      props.open && poisoned === null
+        ? { tick: store.getView().tick, value: store.stateHash() }
+        : null,
+    [store, props.open, poisoned, gameId],
+  );
 
-  const refresh = (): void => {
-    setSaves(store.storage === null ? [] : listSaves(store.storage));
-  };
-  useEffect(() => {
-    if (props.open) refresh();
-  }, [props.open]);
   const fail = (text: string): void => {
     setMessage({ tone: 'neg', text });
+  };
+  const refresh = async (): Promise<void> => {
+    if (store.storage === null) return;
+    try {
+      setSaves(await listSaves(store.storage));
+      setProblem((await store.storage.problem?.()) ?? null);
+    } catch (error) {
+      setSaves([]);
+      setProblem(saveErrorText(error));
+    }
+  };
+  useEffect(() => {
+    session.current += 1;
+    if (!props.open) return;
+    setMessage(null);
+    void refresh();
+  }, [props.open]);
+
+  /** Runs one storage action at a time. `current()` is false once the dialog has been closed. */
+  const exclusive = (task: (current: () => boolean) => Promise<void>): void => {
+    if (running.current) return;
+    running.current = true;
+    setBusy(true);
+    setMessage(null);
+    const opened = session.current;
+    const current = (): boolean => session.current === opened;
+    void task(current)
+      .catch((error: unknown) => {
+        if (current()) fail(saveErrorText(error));
+      })
+      .finally(() => {
+        running.current = false;
+        setBusy(false);
+      });
   };
 
   const save = (): void => {
@@ -40,39 +82,48 @@ export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): R
       fail('Enter a slot name of 1 to 32 characters.');
       return;
     }
-    if (store.storage === null) {
-      fail('Browser storage is unavailable. Use Export instead.');
-      return;
-    }
-    try {
-      const meta = writeSave(store.storage, name, store.getWorld(), Date.now());
-      setMessage({
-        tone: 'pos',
-        text: `Saved "${name}" at day ${String(meta.tick)} (hash ${meta.hash}).`,
-      });
-      refresh();
-    } catch (error) {
-      fail(error instanceof Error ? `Save failed: ${error.message}` : 'Save failed.');
-    }
+    exclusive(async (current) => {
+      const game = store.getView().gameId;
+      const meta = await store.saveSlot(name, Date.now());
+      await refresh();
+      // The save is good either way, but it is not news about a game started since.
+      if (current() && store.getView().gameId === game) {
+        setMessage({
+          tone: 'pos',
+          text: `Saved "${name}" at day ${String(meta.tick)} (hash ${meta.hash}).`,
+        });
+      }
+    });
   };
 
   const load = (name: string): void => {
-    const result = store.loadSlot(name);
-    if (result.ok) props.onClose();
-    else fail(result.message);
+    exclusive(async (current) => {
+      const result = await store.loadSlot(name);
+      if (!current()) return;
+      if (result.ok) props.onClose();
+      else fail(result.message);
+    });
+  };
+
+  const remove = (name: string): void => {
+    exclusive(async () => {
+      if (store.storage !== null) await deleteSave(store.storage, name);
+      await refresh();
+    });
   };
 
   const exportFile = (): void => {
-    const text = store.serialize() ?? lastGood;
-    if (text === null) {
-      fail('Nothing to export.');
-      return;
-    }
-    downloadText(`nepo-seed${String(seed)}-day${String(tick)}.json`, text);
+    const name = `nepo-seed${String(seed)}-day${String(tick)}.json`;
+    const text = store.serialize();
+    if (text === null) recovery.run(`nepo-seed${String(seed)}-last-good.json`);
+    else downloadText(name, text);
   };
 
   const importFile = (file: File): void => {
-    void file.text().then((text) => {
+    exclusive(async (current) => {
+      const game = store.getView().gameId;
+      const text = await file.text();
+      if (!current() || store.getView().gameId !== game) return;
       const result = store.loadFromText(text);
       if (result.ok) props.onClose();
       else fail(result.message);
@@ -95,7 +146,7 @@ export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): R
               setSlot(e.target.value);
             }}
           />
-          <Button variant="primary" onClick={save} disabled={poisoned !== null}>
+          <Button variant="primary" onClick={save} disabled={busy || poisoned !== null}>
             Save
           </Button>
         </div>
@@ -106,15 +157,22 @@ export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): R
         <dd className="num">{seed}</dd>
         <dt>Day</dt>
         <dd className="num">{tick}</dd>
-        <dt>State hash</dt>
-        <dd className="num">{hash ?? '—'}</dd>
+        <dt>State hash{hashed === null ? '' : ` at day ${String(hashed.tick)}`}</dt>
+        <dd className="num">{hashed?.value ?? '—'}</dd>
       </dl>
 
-      {message !== null && <p className={`form-status ${message.tone}`}>{message.text}</p>}
+      {message !== null && (
+        <p className={`form-status ${message.tone}`} role="status">
+          {message.text}
+        </p>
+      )}
 
       <h3 className="subhead">Saved games</h3>
-      {store.storage === null && (
-        <p className="note">Browser storage is blocked; slots are unavailable.</p>
+      {store.storage === null && <p className="note">{STORE_UNAVAILABLE_TEXT}</p>}
+      {problem !== null && (
+        <p className="form-status neg" role="alert">
+          {problem}
+        </p>
       )}
       {store.storage !== null && saves.length === 0 && <p className="note">No saved games yet.</p>}
       <ul className="save-list">
@@ -131,6 +189,7 @@ export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): R
             <div className="save-actions">
               <Button
                 size="sm"
+                disabled={busy}
                 onClick={() => {
                   load(s.slot);
                 }}
@@ -140,9 +199,9 @@ export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): R
               <Button
                 size="sm"
                 variant="danger"
+                disabled={busy}
                 onClick={() => {
-                  if (store.storage !== null) deleteSave(store.storage, s.slot);
-                  refresh();
+                  remove(s.slot);
                 }}
               >
                 Delete
@@ -153,9 +212,17 @@ export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): R
       </ul>
 
       <h3 className="subhead">File</h3>
+      {recovery.status !== '' && (
+        <p className="form-status muted" role="status">
+          {recovery.status}
+        </p>
+      )}
       <div className="form-row">
-        <Button onClick={exportFile}>Export snapshot</Button>
+        <Button onClick={exportFile} disabled={recovery.busy}>
+          Export snapshot
+        </Button>
         <Button
+          disabled={busy}
           onClick={() => {
             fileInput.current?.click();
           }}

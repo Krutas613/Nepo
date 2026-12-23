@@ -1,5 +1,5 @@
 import { useState, type ReactElement } from 'react';
-import type { ContentPack, ProductId, Store, StoreId, WorldState } from '@nepo/sim';
+import type { CompanyId, ContentPack, ProductId, Store, StoreId, WorldState } from '@nepo/sim';
 import { shelfUnitCost, shelfUnits, storeDayPreview } from '@nepo/sim/retail';
 import { money } from '@nepo/sim';
 import {
@@ -28,10 +28,12 @@ import {
   daysLeft,
   facilityName,
   killRatio,
+  marketShortfalls,
   playerFacilityIds,
   playerStoreIds,
   productName,
   referencePriceOf,
+  shelfSettings,
   storeName,
 } from '../sim/ops.js';
 import { usePlayerId } from '../sim/queries-hooks.js';
@@ -71,6 +73,7 @@ function ShelfTable(props: {
 }): ReactElement {
   const { content, state, store } = props;
   const lines = Object.entries(store.shelves).sort(([a], [b]) => a.localeCompare(b));
+  const shortfalls = marketShortfalls(content, state, store.ownerId);
   return (
     <div className="table-scroll">
       <table className="mini">
@@ -84,7 +87,7 @@ function ShelfTable(props: {
             <th>Vs ref.</th>
             <th>Sold last day</th>
             <th>Revenue</th>
-            <th>Unmet</th>
+            <th title="Buyers at this price who found the shelf empty on the last day">Unserved</th>
           </tr>
         </thead>
         <tbody>
@@ -125,7 +128,13 @@ function ShelfTable(props: {
                 <td>
                   <Money value={line.revenueToday} />
                 </td>
-                <td className="num">{formatQty(line.unmetToday)}</td>
+                <td className="num">
+                  {formatQty(
+                    shortfalls.find(
+                      (s) => s.marketId === store.marketId && s.productId === productId,
+                    )?.byStore[store.id] ?? 0,
+                  )}
+                </td>
               </tr>
             );
           })}
@@ -149,7 +158,8 @@ function PriceForm(props: { storeId: StoreId; productId: ProductId }): ReactElem
   if (store === undefined) return null;
   const line = store.shelves[productId];
   const reference = referencePriceOf(state, store, productId);
-  const current = line?.price ?? null;
+  const settings = shelfSettings(state, storeId, productId);
+  const current = settings?.price ?? null;
   const follow = followDraft ?? current === null;
   const text = draft ?? (current !== null ? moneyText(current) : '');
   const price = follow ? reference : parseMoneyText(text);
@@ -161,7 +171,7 @@ function PriceForm(props: { storeId: StoreId; productId: ProductId }): ReactElem
       ? null
       : storeDayPreview(line.lot, money(price), demand);
   // Shelves are usually empty at the end of a day, so also show what a restocked shelf sells.
-  const shelfTarget = line?.restock.targetStock ?? 0;
+  const shelfTarget = settings?.targetStock ?? 0;
   const fullShelf =
     preview !== null || demand === null || price === null || shelfTarget === 0
       ? null
@@ -249,7 +259,7 @@ function RestockForm(props: { storeId: StoreId; productId: ProductId }): ReactEl
   const store = state.retail.stores[storeId];
   if (store === undefined) return null;
   const format = content.storeFormats[store.formatId];
-  const line = store.shelves[productId];
+  const settings = shelfSettings(state, storeId, productId);
   // Same-city factories that can make the product.
   const sources = playerFacilityIds(state, player).filter((id) => {
     const f = state.manufacturing.facilities[id];
@@ -260,11 +270,11 @@ function RestockForm(props: { storeId: StoreId; productId: ProductId }): ReactEl
       )
     );
   });
-  const currentSource = line?.restock.sourceFacilityId ?? null;
-  const source = sourceDraft ?? currentSource ?? (line === undefined ? (sources[0] ?? '') : '');
-  const targetNow = line?.restock.targetStock ?? 0;
+  // Suggest a source and a full shelf only while nothing has been set; otherwise show what is set.
+  const source =
+    sourceDraft ?? (settings === null ? (sources[0] ?? '') : (settings.sourceFacilityId ?? ''));
   const targetText =
-    targetDraft ?? String(targetNow > 0 ? targetNow : (format?.shelfCapacity ?? 0));
+    targetDraft ?? String(settings === null ? (format?.shelfCapacity ?? 0) : settings.targetStock);
   const target = parseIntText(targetText);
 
   return (
@@ -382,7 +392,17 @@ function StoreDetail({ storeId }: { storeId: StoreId }): ReactElement | null {
   );
 }
 
-function tableColumns(content: ContentPack, state: WorldState): Column<StoreId>[] {
+function tableColumns(
+  content: ContentPack,
+  state: WorldState,
+  player: CompanyId | null,
+): Column<StoreId>[] {
+  const unserved = new Map<StoreId, number>();
+  for (const shortfall of marketShortfalls(content, state, player)) {
+    for (const [id, n] of Object.entries(shortfall.byStore) as [StoreId, number][]) {
+      unserved.set(id, (unserved.get(id) ?? 0) + n);
+    }
+  }
   const num = (
     key: string,
     header: string,
@@ -430,7 +450,7 @@ function tableColumns(content: ContentPack, state: WorldState): Column<StoreId>[
     },
     num('stock', 'Stock', '80px', (s) => <Qty value={shelfUnits(s)} />),
     num('sold', 'Sold', '80px', (s) => <Qty value={sum(s, (l) => l.soldToday)} />),
-    num('unmet', 'Unmet', '80px', (s) => <Qty value={sum(s, (l) => l.unmetToday)} />),
+    num('unserved', 'Unserved', '80px', (s) => <Qty value={unserved.get(s.id) ?? 0} />),
     num('rev', 'Revenue last day', '170px', (s) => <Money value={sum(s, (l) => l.revenueToday)} />),
   ];
 }
@@ -452,7 +472,7 @@ export function Stores(): ReactElement {
             aria-label="Stores"
             height={Math.min(320, 64 + Math.max(1, ids.length) * 28)}
             rows={ids}
-            columns={tableColumns(content, world.state)}
+            columns={tableColumns(content, world.state, player)}
             rowKey={(id) => id}
             selectedKey={selected}
             onRowClick={(id) => {

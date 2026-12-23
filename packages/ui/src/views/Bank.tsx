@@ -27,7 +27,7 @@ import {
 import { useSelector } from '../sim/hooks.js';
 import { loanName, nextPayment, playerBalanceSheet, playerDebt, playerLoans } from '../sim/ops.js';
 import { usePlayerCash, usePlayerId } from '../sim/queries-hooks.js';
-import { CommandStatus, useCommand } from './useCommand.js';
+import { CommandStatus, useCommand, type CommandHandle } from './useCommand.js';
 
 /** Why underwriting says no, in the player's words. */
 function rejectionText(
@@ -137,11 +137,19 @@ function LoanForm(): ReactElement | null {
   );
 }
 
-function RepayForm({ loan }: { loan: Loan }): ReactElement {
+/** `command` is owned by `Bank`: a full repayment closes the loan and unmounts this form. */
+function RepayForm({
+  loan,
+  command,
+  onSend,
+}: {
+  loan: Loan;
+  command: CommandHandle;
+  onSend: () => void;
+}): ReactElement {
   const player = usePlayerId();
   const cash = usePlayerCash() ?? 0;
   const [amount, setAmount] = useState('');
-  const command = useCommand();
   const owed = loan.outstanding + loan.accruedInterest;
   const value = parseMoneyText(amount);
   const short = value !== null && value > cash;
@@ -152,6 +160,7 @@ function RepayForm({ loan }: { loan: Loan }): ReactElement {
         e.preventDefault();
         if (player === null || value === null || value < 1) return;
         command.send(repayLoan(player, loan.id, value));
+        onSend();
         setAmount('');
       }}
     >
@@ -183,7 +192,6 @@ function RepayForm({ loan }: { loan: Loan }): ReactElement {
           Repay
         </Button>
       </div>
-      <CommandStatus command={command} done="Repayment made." />
     </form>
   );
 }
@@ -200,6 +208,8 @@ export function Bank(): ReactElement {
   const [picked, setPicked] = useState<string | null>(null);
   const open = loans.filter((l) => l.status !== 'closed');
   const selected = open.find((l) => l.id === picked) ?? open[0] ?? null;
+  const repayment = useCommand();
+  const [repaid, setRepaid] = useState('');
   const credit = player === null ? undefined : state.finance.credit[player];
   const used = Math.max(0, -cash);
   const standing =
@@ -320,9 +330,19 @@ export function Bank(): ReactElement {
               empty="No loans. The overdraft covers small shortfalls automatically."
             />
           </Panel>
-          {selected !== null && (
+          {(selected !== null || repayment.seqs.length > 0 || repayment.shapeError !== null) && (
             <Panel title="Early repayment">
-              <RepayForm key={selected.id} loan={selected} />
+              {selected !== null && (
+                <RepayForm
+                  key={selected.id}
+                  loan={selected}
+                  command={repayment}
+                  onSend={() => {
+                    setRepaid(loanName(selected.id));
+                  }}
+                />
+              )}
+              <CommandStatus command={repayment} done={`Repayment made on ${repaid}.`} />
             </Panel>
           )}
         </div>

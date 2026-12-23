@@ -182,19 +182,19 @@ describe('selector narrowing', () => {
 });
 
 describe('save / load', () => {
-  it('round-trips through storage with an identical hash and keeps running', () => {
+  it('round-trips through storage with an identical hash and keeps running', async () => {
     const store = makeStore(11);
     store.stepMany(75);
     const hash = store.stateHash();
     const storage = store.storage;
     if (storage === null) throw new Error('storage');
-    const meta = writeSave(storage, 'slot a', store.getWorld(), 1234);
+    const meta = await writeSave(storage, 'slot a', store.getWorld(), 1234);
     expect(meta.hash).toBe(hash);
-    expect(listSaves(storage).map((m) => m.slot)).toEqual(['slot a']);
+    expect((await listSaves(storage)).map((m) => m.slot)).toEqual(['slot a']);
 
     store.stepMany(100);
     expect(store.stateHash()).not.toBe(hash);
-    expect(store.loadSlot('slot a')).toEqual({ ok: true });
+    expect(await store.loadSlot('slot a')).toEqual({ ok: true });
     expect(store.getView().tick).toBe(75);
     expect(store.stateHash()).toBe(hash);
     expect(hashState(store.getWorld().state)).toBe(hash);
@@ -206,7 +206,7 @@ describe('save / load', () => {
     expect(store.stateHash()).toBe(straight.stateHash());
   });
 
-  it('reports a friendly error for bad files and leaves the game untouched', () => {
+  it('reports a friendly error for bad files and leaves the game untouched', async () => {
     const store = makeStore();
     store.stepMany(3);
     const before = store.stateHash();
@@ -215,19 +215,19 @@ describe('save / load', () => {
     const tampered = JSON.parse(store.serialize() ?? '{}') as { state: { seed: number } };
     tampered.state.seed += 1;
     expect(store.loadFromText(JSON.stringify(tampered))).toMatchObject({ ok: false });
-    expect(store.loadSlot('missing')).toMatchObject({ ok: false, code: 'missing' });
+    expect(await store.loadSlot('missing')).toMatchObject({ ok: false, code: 'missing' });
     expect(store.stateHash()).toBe(before);
   });
 
-  it('manages slots', () => {
+  it('manages slots', async () => {
     const storage = createMemoryStorage();
     const world: World = makeStore().getWorld();
-    writeSave(storage, 'one', world, 1);
-    writeSave(storage, 'two', world, 2);
-    expect(listSaves(storage).map((m) => m.slot)).toEqual(['two', 'one']);
-    deleteSave(storage, 'two');
-    expect(readSave(storage, 'two')).toBeNull();
-    expect(listSaves(storage)).toHaveLength(1);
+    await writeSave(storage, 'one', world, 1);
+    await writeSave(storage, 'two', world, 2);
+    expect((await listSaves(storage)).map((m) => m.slot)).toEqual(['two', 'one']);
+    await deleteSave(storage, 'two');
+    expect(await readSave(storage, 'two')).toBeNull();
+    expect(await listSaves(storage)).toHaveLength(1);
     expect(normalizeSlotName('  x ')).toBe('x');
     expect(normalizeSlotName('')).toBeNull();
     expect(normalizeSlotName('y'.repeat(33))).toBeNull();
@@ -246,7 +246,7 @@ describe('poisoned world', () => {
     },
   };
 
-  it('pauses, records seed/tick/code, disables stepping and keeps a last-good snapshot', () => {
+  it('pauses, records seed/tick/code, disables stepping and can rebuild the last good day', async () => {
     const store = new GameStore({
       scheduler: noFrames,
       storage: null,
@@ -258,18 +258,19 @@ describe('poisoned world', () => {
     expect(view.poisoned).toMatchObject({ seed: 9 });
     expect(view.poisoned?.tick).toBe(5);
     expect(view.clock.running).toBe(false);
-    expect(view.lastGood).not.toBeNull();
     expect(store.serialize()).toBeNull();
     const tick = view.tick;
     store.stepOnce();
     expect(store.getView().tick).toBe(tick);
-    // The exported last-good snapshot is loadable by a healthy store.
+    // The recovered snapshot is the day before the failure and loads in a healthy store.
+    const lastGood = await store.recoverSnapshot();
     const healthy = new GameStore({
       scheduler: noFrames,
       storage: null,
       systems: [accountingSystem, bomb],
     });
-    expect(healthy.loadFromText(view.lastGood ?? '')).toEqual({ ok: true });
+    expect(healthy.loadFromText(lastGood)).toEqual({ ok: true });
+    expect(healthy.getView().tick).toBe(5);
   });
 });
 

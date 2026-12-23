@@ -1,4 +1,12 @@
-import { useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react';
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import { useElementSize } from './useElementSize.js';
 import { computeWindow } from './virtual.js';
 
@@ -31,9 +39,22 @@ export interface DataTableProps<T> {
 const OVERSCAN = 8;
 const FALLBACK_VIEWPORT = 480;
 
+/** What a key does on the focused row at view position `index` of `count`. */
+export function rowKeyAction(key: string, index: number, count: number): 'select' | number | null {
+  if (key === 'Enter' || key === ' ') return 'select';
+  if (key === 'ArrowDown') return Math.min(count - 1, index + 1);
+  if (key === 'ArrowUp') return Math.max(0, index - 1);
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  return null;
+}
+
 /**
  * Virtualized table: only rows intersecting the viewport (plus overscan) are in the DOM, so
  * 100k rows cost the same as 30. Fixed row height, CSS-grid columns shared by header and rows.
+ *
+ * With `onRowClick` it is a grid of selectable rows: one row is in the tab order, arrows, Home and
+ * End move between rows, Enter and Space select.
  */
 export function DataTable<T>(props: DataTableProps<T>): ReactElement {
   const { rows, columns, rowKey, rowHeight = 28, height, reverse = false, empty } = props;
@@ -49,6 +70,57 @@ export function DataTable<T>(props: DataTableProps<T>): ReactElement {
     count,
     overscan: OVERSCAN,
   });
+
+  const selectable = props.onRowClick !== undefined;
+  // The row the keyboard is on, by key, so it follows its row when rows are added.
+  const [cursor, setCursor] = useState<string | null>(null);
+  const focusPending = useRef(false);
+  const keyAt = (i: number): string | null => {
+    const dataIndex = reverse ? count - 1 - i : i;
+    const row = rows[dataIndex];
+    return row === undefined ? null : rowKey(row, dataIndex);
+  };
+  // The single tab stop: the keyboard's row, else the selected one, else the first in view.
+  let tabStop: string | null = null;
+  if (selectable) {
+    const rendered = new Set<string | null>();
+    for (let i = win.start; i < win.end; i++) rendered.add(keyAt(i));
+    tabStop =
+      [cursor, props.selectedKey ?? null].find((k) => k !== null && rendered.has(k)) ?? null;
+    tabStop ??= keyAt(Math.max(0, Math.min(count - 1, Math.ceil(scrollTop / rowHeight))));
+  }
+
+  useLayoutEffect(() => {
+    if (!focusPending.current) return;
+    const target = scroller.current?.querySelector<HTMLElement>('[role="row"][tabindex="0"]');
+    if (target === null || target === undefined) return;
+    focusPending.current = false;
+    target.focus({ preventScroll: true });
+  });
+
+  /** Scrolls view position `i` into sight and gives it focus once it is rendered. */
+  const moveTo = (i: number): void => {
+    const element = scroller.current;
+    if (element !== null) {
+      const top = i * rowHeight;
+      if (top < element.scrollTop) element.scrollTop = top;
+      else if (top + rowHeight > element.scrollTop + element.clientHeight) {
+        element.scrollTop = top + rowHeight - element.clientHeight;
+      }
+      setScrollTop(element.scrollTop);
+    }
+    focusPending.current = true;
+    setCursor(keyAt(i));
+  };
+
+  const onRowKeyDown = (e: KeyboardEvent, i: number, row: T, dataIndex: number): void => {
+    if (e.target !== e.currentTarget || e.altKey || e.ctrlKey || e.metaKey) return;
+    const action = rowKeyAction(e.key, i, count);
+    if (action === null) return;
+    e.preventDefault();
+    if (action !== 'select') moveTo(action);
+    else if (!e.repeat) props.onRowClick?.(row, dataIndex);
+  };
 
   const template = columns.map((c) => c.width ?? '1fr').join(' ');
   const gridStyle: CSSProperties = { gridTemplateColumns: template };
@@ -73,6 +145,22 @@ export function DataTable<T>(props: DataTableProps<T>): ReactElement {
         key={key}
         role="row"
         aria-rowindex={i + 2}
+        aria-selected={selectable ? props.selectedKey === key : undefined}
+        tabIndex={selectable ? (key === tabStop ? 0 : -1) : undefined}
+        onFocus={
+          selectable
+            ? () => {
+                setCursor(key);
+              }
+            : undefined
+        }
+        onKeyDown={
+          selectable
+            ? (e) => {
+                onRowKeyDown(e, i, row, dataIndex);
+              }
+            : undefined
+        }
         className={cls}
         style={rowStyle}
         onClick={
@@ -84,7 +172,11 @@ export function DataTable<T>(props: DataTableProps<T>): ReactElement {
         }
       >
         {columns.map((c) => (
-          <div key={c.key} role="cell" className={`dt-cell align-${c.align ?? 'left'}`}>
+          <div
+            key={c.key}
+            role={selectable ? 'gridcell' : 'cell'}
+            className={`dt-cell align-${c.align ?? 'left'}`}
+          >
             {c.render(row, dataIndex)}
           </div>
         ))}
@@ -95,7 +187,7 @@ export function DataTable<T>(props: DataTableProps<T>): ReactElement {
   return (
     <div
       className="dt"
-      role="table"
+      role={selectable ? 'grid' : 'table'}
       aria-label={props['aria-label']}
       aria-rowcount={count + 1}
       style={height !== undefined ? { height } : undefined}

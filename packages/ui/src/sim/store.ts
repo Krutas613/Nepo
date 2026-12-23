@@ -29,7 +29,18 @@ import type { Scenario } from '@nepo/sim/schema';
 import { loadScenario, type ScenarioId } from './content.js';
 import { EventLog } from './eventLog.js';
 import { browserScheduler, GameClock, type ClockState, type FrameScheduler } from './clock.js';
-import { createLocalStorage, readSave, serializeWorld, type SaveStorage } from './saves.js';
+import { replaySnapshot, type RecoveryPlan } from './recovery.js';
+import {
+  createBrowserStorage,
+  readSave,
+  saveErrorText,
+  serializeWorld,
+  StoreUnavailableError,
+  writeSave,
+  type SaveMeta,
+  type SaveStorage,
+} from './saves.js';
+import { cashHistory } from './queries.js';
 import { cashOf, playerCompanyId } from './selectors.js';
 import { SeriesBuffer, type SeriesPoint } from './series.js';
 import { DEFAULT_SCENARIO_ID, DEFAULT_SEED, SYSTEMS } from './systems.js';
@@ -38,8 +49,6 @@ export { EVENT_BUFFER_CAP } from './eventLog.js';
 
 export const REJECTION_CAP = 100;
 export const SERIES_CAP = 5_000;
-/** The "last good" snapshot is refreshed at most this often (ticks). */
-export const LAST_GOOD_INTERVAL = 90;
 
 export interface Rejection {
   tick: number;
@@ -72,8 +81,8 @@ export interface GameView {
   readonly cashSeries: readonly SeriesPoint[];
   readonly clock: ClockState;
   readonly poisoned: PoisonInfo | null;
-  /** Plain-JSON snapshot text of the last known-good state (for "export snapshot" after a crash). */
-  readonly lastGood: string | null;
+  /** Day of the new game, load or save that crash recovery replays from. */
+  readonly recoveryBaseTick: number;
 }
 
 export type DispatchResult =
@@ -83,7 +92,7 @@ export type LoadResult = { ok: true } | { ok: false; code: string; message: stri
 
 export interface GameStoreOptions {
   scheduler?: FrameScheduler;
-  /** Defaults to `localStorage` (or `null` where blocked). */
+  /** Defaults to the browser's IndexedDB (or `null` outside a browser). */
   storage?: SaveStorage | null;
   systems?: readonly AnySystem[];
   seed?: number;
@@ -121,8 +130,12 @@ export class GameStore {
   private readonly prices = new Map<string, SeriesBuffer>();
   private rejections: Rejection[] = [];
   private poisoned: PoisonInfo | null = null;
-  private lastGood: string | null = null;
-  private lastGoodTick = -Infinity;
+  private base = { text: '', tick: 0 };
+  private commandLog: RecoveryPlan['commands'][number][] = [];
+  /** The last day reached by a step that did not fail. */
+  private goodTick = 0;
+  /** Counts slot loads, so that only the latest one is applied. */
+  private loadRequest = 0;
   private version = 0;
   private gameId = 0;
   private view: GameView;
@@ -133,7 +146,10 @@ export class GameStore {
 
   constructor(options: GameStoreOptions = {}) {
     this.systems = options.systems ?? SYSTEMS;
-    this.storage = options.storage === undefined ? createLocalStorage() : options.storage;
+    this.storage = options.storage === undefined ? createBrowserStorage() : options.storage;
+    // Move any older saves now rather than when the player first opens the dialog. A failure is
+    // reported by `problem()` there.
+    this.storage?.problem?.().catch(() => undefined);
     this.scenario =
       options.world?.scenario ?? options.scenario ?? loadScenario(DEFAULT_SCENARIO_ID);
     this.world =
@@ -210,8 +226,10 @@ export class GameStore {
    * `command.rejected` events after the next step and are collected in `GameView.rejections`.
    */
   dispatch(input: CommandInput): DispatchResult {
+    const tick = this.world.state.tick;
     const result = submit(this.world, input);
     if (!result.ok) return { ok: false, error: result.error };
+    this.commandLog.push({ tick, input: structuredClone(input) });
     this.commit();
     return { ok: true, seq: result.value, executesOnTick: this.world.state.tick };
   }
@@ -228,6 +246,19 @@ export class GameStore {
     this.poisoned = null;
     this.resetBuffers();
     this.commit();
+  }
+
+  /**
+   * Saves the live world. It is serialised before the promise is returned, so the clock or a new
+   * game cannot change what is written. Rejects if the storage does.
+   */
+  async saveSlot(slot: string, nowMs: number): Promise<SaveMeta> {
+    if (this.storage === null) throw new StoreUnavailableError();
+    const text = serializeWorld(this.world);
+    // The save doubles as the new recovery base, which keeps a replay short.
+    this.setBase(text);
+    this.commit();
+    return writeSave(this.storage, slot, this.world, nowMs, text);
   }
 
   /** Restores from snapshot JSON text. On failure the current game is untouched. */
@@ -258,20 +289,52 @@ export class GameStore {
     this.scenario = next.scenario;
     this.gameId += 1;
     this.poisoned = null;
-    this.resetBuffers();
+    this.resetBuffers(text);
     this.commit();
     return { ok: true };
   }
 
-  loadSlot(slot: string): LoadResult {
-    const text = this.storage === null ? null : readSave(this.storage, slot);
+  /** Loads a slot, unless another load or a new game happens while it is being read. */
+  async loadSlot(slot: string): Promise<LoadResult> {
+    const request = ++this.loadRequest;
+    const gameId = this.gameId;
+    let text: string | null;
+    try {
+      text = this.storage === null ? null : await readSave(this.storage, slot);
+    } catch (error) {
+      return { ok: false, code: 'storage', message: saveErrorText(error) };
+    }
+    if (request !== this.loadRequest || gameId !== this.gameId) {
+      return { ok: false, code: 'superseded', message: 'Another game was started first.' };
+    }
     if (text === null) return { ok: false, code: 'missing', message: `No save named "${slot}".` };
     return this.loadFromText(text);
   }
 
-  /** Snapshot JSON of the live world, or `null` if poisoned (use `GameView.lastGood`). */
+  /** Snapshot JSON of the live world, or `null` if poisoned (use `recoverSnapshot`). */
   serialize(): string | null {
     return isWorldPoisoned(this.world) ? null : serializeWorld(this.world);
+  }
+
+  /**
+   * Snapshot JSON of the last day that stepped without failing, rebuilt by replay. Yields to the
+   * browser while it works.
+   */
+  recoverSnapshot(onProgress?: (tick: number) => void): Promise<string> {
+    return replaySnapshot(
+      {
+        base: this.base.text,
+        commands: this.commandLog.slice(),
+        targetTick: this.goodTick,
+      },
+      this.systems,
+      onProgress,
+    );
+  }
+
+  /** The new-game, load or save snapshot that recovery replays from; needs no replay. */
+  recoveryBase(): { text: string; tick: number } {
+    return this.base;
   }
 
   /** `hashState` of the live state (16 hex chars): the replay/compare key shown after loading. */
@@ -297,6 +360,7 @@ export class GameStore {
 
   private stepWorld(): void {
     const result = step(this.world);
+    this.goodTick = this.world.state.tick;
     for (const event of result.events) {
       this.log.push(event);
       if (event.type === 'command.rejected') {
@@ -334,18 +398,31 @@ export class GameStore {
     series.push(tick, value);
   }
 
-  private resetBuffers(): void {
+  private setBase(text: string): void {
+    this.base = { text, tick: this.world.state.tick };
+    this.commandLog = [];
+    this.goodTick = this.world.state.tick;
+  }
+
+  /** For a world that just replaced the old one. `text` is its snapshot, if already at hand. */
+  private resetBuffers(text: string = serializeWorld(this.world)): void {
     this.log.clear();
     for (const event of this.world.lastEvents) this.log.push(event);
     this.prices.clear();
     this.rejections = [];
     this.cash.clear();
-    this.lastGood = null;
-    this.lastGoodTick = -Infinity;
+    const state = this.world.state;
+    const player = playerCompanyId(state);
+    if (player !== null) {
+      // Rebuilt from the journal; the current day is added by `recordSeries` below.
+      for (const point of cashHistory(state, player, SERIES_CAP)) {
+        if (point.tick < state.tick) this.cash.push(point.tick, point.value);
+      }
+    }
     this.eventsDirty = true;
     this.cashDirty = true;
     this.recordSeries();
-    this.refreshLastGood();
+    this.setBase(text);
   }
 
   private markPoisoned(error: unknown): void {
@@ -362,14 +439,6 @@ export class GameStore {
     if (this.rejections.length > REJECTION_CAP) {
       this.rejections = this.rejections.slice(this.rejections.length - REJECTION_CAP);
     }
-  }
-
-  private refreshLastGood(): void {
-    if (this.poisoned !== null || isWorldPoisoned(this.world)) return;
-    const tick = this.world.state.tick;
-    if (tick - this.lastGoodTick < LAST_GOOD_INTERVAL && this.lastGood !== null) return;
-    this.lastGood = serializeWorld(this.world);
-    this.lastGoodTick = tick;
   }
 
   private buildView(): GameView {
@@ -393,13 +462,12 @@ export class GameStore {
       cashSeries: this.cashCopy,
       clock: this.clock.getState(),
       poisoned: this.poisoned,
-      lastGood: this.lastGood,
+      recoveryBaseTick: this.base.tick,
     };
   }
 
   private commit(): void {
     this.trimBuffers();
-    this.refreshLastGood();
     this.version += 1;
     this.view = this.buildView();
     for (const listener of [...this.listeners]) listener();

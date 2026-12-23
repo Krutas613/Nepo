@@ -7,6 +7,7 @@ import type { GameView } from '../sim/store.js';
 import { usePlayerCash, usePlayerReports } from '../sim/queries-hooks.js';
 import { latestReport, liveReport } from '../sim/queries.js';
 import { playerCompanyId } from '../sim/selectors.js';
+import { changeOver } from '../sim/series.js';
 import {
   advisories,
   playerDebt,
@@ -81,8 +82,7 @@ function CashPosition(): ReactElement {
   const series = useSelector((v) => v.cashSeries);
   const player = playerCompanyId(world.state);
   const runway = runwayDays(world.scenario.content, world.state, player);
-  const last = series[series.length - 1];
-  const past = series[Math.max(0, series.length - 31)];
+  const change = changeOver(series, 30);
   const report = liveReport(world.state, player);
   return (
     <dl className="kv">
@@ -90,10 +90,10 @@ function CashPosition(): ReactElement {
       <dd className="num">{runway === null ? 'No fixed costs yet' : `${String(runway)} days`}</dd>
       <dt>Cash change, last 30 days</dt>
       <dd>
-        {last === undefined || past === undefined ? (
-          '—'
+        {change === null ? (
+          <span className="muted">&mdash; after 30 days</span>
         ) : (
-          <Money value={last.value - past.value} tintPositive />
+          <Money value={change} tintPositive />
         )}
       </dd>
       <dt>Operating cash flow, month to date</dt>

@@ -10,6 +10,7 @@ import {
   type Facility,
   type FacilityId,
   type Loan,
+  type MarketId,
   type Money,
   type ProductId,
   type StarvedReason,
@@ -148,6 +149,145 @@ export function dailyDemandAt(
   return Math.floor(baseline * g);
 }
 
+export interface Shortfall {
+  marketId: MarketId;
+  productId: ProductId;
+  /** Buyers who would have bought at your prices but found the shelves empty, last day. */
+  unserved: number;
+  /** Units your stores sold in this market. */
+  sold: number;
+  /** `unserved` split over the stores that sold out; the parts add up to it. */
+  byStore: Partial<Record<StoreId, number>>;
+}
+
+/**
+ * Unserved buyers per market and product, at the player's own prices. The sim's `unmetToday` is
+ * demand left over at the reference price and is repeated on every sold-out store, so it is not a
+ * head count. Here demand is what the stores together would sell with ample stock: each store's
+ * share of `D g_i g_i / sum(g)` (economy.md section 5), or `D g` for a single store.
+ */
+export function marketShortfalls(
+  content: ContentPack,
+  state: WorldState,
+  player: CompanyId | null,
+): Shortfall[] {
+  const groups = new Map<string, { storeId: StoreId; store: Store; productId: ProductId }[]>();
+  for (const storeId of playerStoreIds(state, player)) {
+    const store = state.retail.stores[storeId];
+    if (store?.status !== 'operating') continue;
+    for (const key of Object.keys(store.shelves).sort()) {
+      const productId = key as ProductId;
+      const line = store.shelves[productId];
+      // A shelf that was empty before trading made no offer.
+      if (line === undefined || (line.lot.quantity === 0 && line.soldToday === 0)) continue;
+      const group = `${store.marketId}\n${productId}`;
+      const members = groups.get(group) ?? [];
+      members.push({ storeId, store, productId });
+      groups.set(group, members);
+    }
+  }
+
+  const out: Shortfall[] = [];
+  for (const members of groups.values()) {
+    const first = members[0];
+    if (first === undefined) continue;
+    const { productId } = first;
+    const marketId = first.store.marketId;
+    const pm = state.economy.markets[marketId]?.products[productId];
+    const elasticity = content.products[productId]?.elasticity;
+    if (pm === undefined || elasticity === undefined) continue;
+    const offers = members.map(({ storeId, store }) => {
+      const line = store.shelves[productId];
+      const price = line?.price ?? pm.referencePrice;
+      return {
+        storeId,
+        sold: line?.soldToday ?? 0,
+        soldOut: line?.lot.quantity === 0,
+        g: captureFraction(
+          price / pm.referencePrice,
+          elasticity,
+          content.economy.pricing.maxCapture,
+        ),
+      };
+    });
+    const weight = offers.reduce((n, o) => n + o.g, 0);
+    const wanted = offers.map((o) => (weight > 0 ? (pm.demandToday * o.g * o.g) / weight : 0));
+    const sold = offers.reduce((n, o) => n + o.sold, 0);
+    const unserved = Math.max(0, Math.floor(wanted.reduce((n, w) => n + w, 0)) - sold);
+    if (unserved === 0 || !offers.some((o) => o.soldOut)) continue;
+
+    // Split over the sold-out stores by how far each fell short of its share.
+    const gaps = offers.map((o, i) => (o.soldOut ? Math.max(0, (wanted[i] ?? 0) - o.sold) : 0));
+    let gapTotal = gaps.reduce((n, g) => n + g, 0);
+    if (gapTotal === 0) {
+      offers.forEach((o, i) => (gaps[i] = o.soldOut ? 1 : 0));
+      gapTotal = gaps.reduce((n, g) => n + g, 0);
+    }
+    const byStore: Shortfall['byStore'] = {};
+    let running = 0;
+    let given = 0;
+    offers.forEach((o, i) => {
+      if (!o.soldOut) return;
+      running += gaps[i] ?? 0;
+      const upTo = Math.round((unserved * running) / gapTotal);
+      byStore[o.storeId] = upTo - given;
+      given = upTo;
+    });
+    out.push({ marketId, productId, unserved, sold, byStore });
+  }
+  return out;
+}
+
+/** A facility's recipe and target as they will be once the queued commands have run. */
+export function facilitySettings(
+  state: WorldState,
+  facilityId: FacilityId,
+): { recipeId: string | null; targetBatches: number } | null {
+  const facility = state.manufacturing.facilities[facilityId];
+  if (facility === undefined) return null;
+  let recipeId: string | null = facility.recipeId;
+  let targetBatches: number = facility.targetBatches;
+  for (const c of state.pendingCommands) {
+    if (c.type === 'facility.set_recipe' && c.payload.facilityId === facilityId) {
+      recipeId = c.payload.recipeId;
+    } else if (c.type === 'facility.set_production' && c.payload.facilityId === facilityId) {
+      targetBatches = c.payload.targetBatches;
+    }
+  }
+  return { recipeId, targetBatches };
+}
+
+/** A shelf line's price and restock policy with queued commands applied; `null` if there is none. */
+export function shelfSettings(
+  state: WorldState,
+  storeId: StoreId,
+  productId: ProductId,
+): { price: Money | null; sourceFacilityId: FacilityId | null; targetStock: number } | null {
+  const line = state.retail.stores[storeId]?.shelves[productId];
+  let settings =
+    line === undefined
+      ? null
+      : {
+          price: line.price,
+          sourceFacilityId: line.restock.sourceFacilityId,
+          targetStock: line.restock.targetStock as number,
+        };
+  const empty = { price: null, sourceFacilityId: null, targetStock: 0 };
+  for (const c of state.pendingCommands) {
+    if (c.type !== 'store.set_price' && c.type !== 'store.set_restock_policy') continue;
+    if (c.payload.storeId !== storeId || c.payload.productId !== productId) continue;
+    settings =
+      c.type === 'store.set_price'
+        ? { ...(settings ?? empty), price: c.payload.price }
+        : {
+            ...(settings ?? empty),
+            sourceFacilityId: c.payload.sourceFacilityId,
+            targetStock: c.payload.targetStock,
+          };
+  }
+  return settings;
+}
+
 export function playerLoans(state: WorldState, player: CompanyId | null): Loan[] {
   return player === null ? [] : loansOfIn(state.finance, player);
 }
@@ -284,12 +424,12 @@ export function advisories(
       add('warn', 'stores', id, `${name} has no restock source, so it has nothing to sell.`);
     }
     for (const [productId, line] of lines) {
-      if (line.soldToday > 0 && line.unmetToday > line.soldToday) {
+      if (line.restock.sourceFacilityId !== null && line.restock.targetStock === 0) {
         add(
-          'info',
+          'warn',
           'stores',
-          `${id}:${productId}:unmet`,
-          `${name} sold out with ${formatQty(line.unmetToday)} buyers unserved: there is room for more supply.`,
+          `${id}:${productId}:target`,
+          `${name}: ${productName(content, productId as ProductId)} has a restock target of 0, so it is not restocked.`,
         );
       }
       const reference = referencePriceOf(state, s, productId as ProductId);
@@ -306,6 +446,24 @@ export function advisories(
           `${name}: ${productName(content, productId as ProductId)} is priced so high nobody buys.`,
         );
     }
+  }
+
+  for (const s of marketShortfalls(content, state, player)) {
+    // Only worth acting on when more buyers were turned away than served.
+    if (s.unserved <= s.sold) continue;
+    const soldOut = Object.keys(s.byStore) as StoreId[];
+    const product = productName(content, s.productId);
+    const market = content.markets[s.marketId]?.name ?? s.marketId;
+    const who =
+      soldOut.length === 1 && soldOut[0] !== undefined
+        ? `${storeName(content, state, soldOut[0])} sold out of ${product}`
+        : `${String(soldOut.length)} stores sold out of ${product} in ${market}`;
+    add(
+      'info',
+      'stores',
+      `unserved:${s.marketId}:${s.productId}`,
+      `${who} with ${formatQty(s.unserved)} buyers unserved at your price: there is room for more supply.`,
+    );
   }
 
   const runway = runwayDays(content, state, player);

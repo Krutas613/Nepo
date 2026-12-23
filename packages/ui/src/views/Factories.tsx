@@ -19,6 +19,7 @@ import {
   batchesStarted,
   daysLeft,
   facilityName,
+  facilitySettings,
   facilityStatus,
   outputUnits,
   playerFacilityIds,
@@ -127,9 +128,13 @@ function LotTable(props: {
 function ProductionForm({ facilityId }: { facilityId: FacilityId }): ReactElement | null {
   const player = usePlayerId();
   const content = useSelector((v) => v.world.scenario.content);
+  // What is in force plus what is queued, so a queued value can still be corrected.
   const current = useSelector((v) => {
     const f = v.world.state.manufacturing.facilities[facilityId];
-    return f === undefined ? null : `${f.typeId}|${f.recipeId ?? ''}|${String(f.targetBatches)}`;
+    const s = facilitySettings(v.world.state, facilityId);
+    return f === undefined || s === null
+      ? null
+      : `${f.typeId}|${s.recipeId ?? ''}|${String(s.targetBatches)}`;
   });
   const [recipeDraft, setRecipeDraft] = useState<string | null>(null);
   const [targetDraft, setTargetDraft] = useState<string | null>(null);
@@ -140,9 +145,9 @@ function ProductionForm({ facilityId }: { facilityId: FacilityId }): ReactElemen
   if (type === undefined) return null;
   const recipes = Object.values(content.recipes).filter((r) => r.facilityType === type.id);
   // A new plant has nothing set: suggest its only recipe at full capacity.
-  const recipeValue = recipeDraft ?? (recipeNow === '' ? (recipes[0]?.id ?? '') : recipeNow);
-  const targetText =
-    targetDraft ?? (targetNow === '0' && recipeNow === '' ? String(type.capacity) : targetNow);
+  const unset = recipeNow === '' && targetNow === '0';
+  const recipeValue = recipeDraft ?? (unset ? (recipes[0]?.id ?? '') : recipeNow);
+  const targetText = targetDraft ?? (unset ? String(type.capacity) : targetNow);
   const target = parseIntText(targetText);
   const recipe = recipes.find((r) => r.id === recipeValue);
   const changed = recipeValue !== recipeNow || (target !== null && String(target) !== targetNow);

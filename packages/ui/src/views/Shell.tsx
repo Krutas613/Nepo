@@ -4,6 +4,7 @@ import { formatDate } from '../format/index.js';
 import { useGameStore, useSelector } from '../sim/hooks.js';
 import { useCalendar, usePlayerCash, usePlayerName } from '../sim/queries-hooks.js';
 import { downloadText } from '../util/download.js';
+import { useRecoveryExport } from './useRecoveryExport.js';
 import { Bank } from './Bank.js';
 import { Events } from './Events.js';
 import { Factories } from './Factories.js';
@@ -81,7 +82,9 @@ function ViewBody({ view }: { view: ViewId }): ReactElement {
 
 function PoisonBanner(): ReactElement | null {
   const poisoned = useSelector((v) => v.poisoned);
-  const lastGood = useSelector((v) => v.lastGood);
+  const store = useGameStore();
+  const baseTick = useSelector((v) => v.recoveryBaseTick);
+  const recovery = useRecoveryExport();
   if (poisoned === null) return null;
   return (
     <div className="banner banner-error" role="alert">
@@ -89,16 +92,28 @@ function PoisonBanner(): ReactElement | null {
         <strong>The simulation stopped.</strong> An invariant failed at day {poisoned.tick} (seed{' '}
         {poisoned.seed}, code <span className="num">{poisoned.code}</span>). Stepping is disabled.
         <div className="muted">{poisoned.message}</div>
+        <div className="muted" role="status">
+          {recovery.status}
+        </div>
       </div>
       <Button
-        disabled={lastGood === null}
+        disabled={recovery.busy}
         onClick={() => {
-          if (lastGood !== null) {
-            downloadText(`nepo-seed${String(poisoned.seed)}-last-good.json`, lastGood);
-          }
+          recovery.run(`nepo-seed${String(poisoned.seed)}-last-good.json`);
         }}
       >
         Export last good snapshot
+      </Button>
+      <Button
+        variant="ghost"
+        onClick={() => {
+          downloadText(
+            `nepo-seed${String(poisoned.seed)}-day${String(baseTick)}.json`,
+            store.recoveryBase().text,
+          );
+        }}
+      >
+        Export day {baseTick} (last new game, load or save)
       </Button>
     </div>
   );
@@ -136,6 +151,16 @@ function Header(props: { onSave: () => void; onNew: () => void }): ReactElement 
   );
 }
 
+/** Whether the focused element uses Space itself, so the play/pause shortcut must leave it alone. */
+export function ownsSpace(target: EventTarget | null): boolean {
+  const element = target as Partial<Pick<Element, 'closest'>> | null;
+  return (
+    typeof element?.closest === 'function' &&
+    element.closest('button, summary, [role="button"], [role="tab"], [role="row"][tabindex]') !==
+      null
+  );
+}
+
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   return target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
@@ -167,6 +192,7 @@ export function Shell(): ReactElement {
       if (isTypingTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
       if (document.querySelector('dialog[open]') !== null) return;
       if (e.key === ' ') {
+        if (ownsSpace(e.target)) return;
         e.preventDefault();
         store.toggle();
       } else if (e.key === '.') {
@@ -186,6 +212,7 @@ export function Shell(): ReactElement {
   };
 
   const rejected = useSelector((v) => v.rejections.length);
+  const gameId = useSelector((v) => v.gameId);
 
   const nav: ReactNode = NAV.map((g) => (
     <div key={g.group} className="nav-group">
@@ -227,7 +254,8 @@ export function Shell(): ReactElement {
       </nav>
       <main className="app-main">
         <PoisonBanner />
-        <ViewBody view={view} />
+        {/* Keyed on the game, so no selection or filter carries over into another one. */}
+        <ViewBody key={gameId} view={view} />
       </main>
       <SaveLoadDialog
         open={dialog === 'save'}
