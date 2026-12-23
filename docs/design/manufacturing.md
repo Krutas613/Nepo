@@ -102,13 +102,33 @@ inputs[p].quantity`; if `need > 0`: `quote = economy.quoteRaw(p, need)`; if `quo
    (one event per facility per day at most). `cash` is re-read from accounting after each posting.
 5. **Operating cost.** If `dailyOperatingCost > 0`: post `cashPurchase(ACCOUNTS.OPEX_FACILITY, amount)`
    (non-discretionary; may take cash negative, ADR-014).
-6. **Depreciation (ADR-009).** If `ctx.date.isMonthEnd` and `accumulatedDepreciation < cost`:
-   `charge = minMoney(scaleMoney(cost, 1 / usefulLifeMonths), cost − accumulatedDepreciation)`; if
-   `charge > 0` post `depreciation(charge)` and add to `accumulatedDepreciation`. First charge is the
-   first month end at which the facility is operating.
+6. **Depreciation (ADR-009).** If `ctx.date.isMonthEnd` and `accumulatedDepreciation < cost`: the
+   charge is the next step of the straight-line schedule `allocateMoney(cost, [1 × usefulLifeMonths])`
+   (`docs/design/accounting.md` section 4, "Straight-line schedule": exactly `usefulLifeMonths`
+   charges summing to `cost`); if `charge > 0` post `depreciation(charge)` and add to
+   `accumulatedDepreciation`. First charge is the first month end at which the facility is operating.
+   (The earlier `scaleMoney(cost, 1 / life)` wording finished a month early or late for some costs
+   and is superseded.)
 
 Rounding: only `scaleMoney`/`allocateMoney`/`mulMoney`. Quantities are integers throughout
 (`Math.floor` on non-negative integers only).
+
+As built (M1 review, accepted):
+
+- **Starvation reason: the last binding limiter wins.** Limiters are evaluated in the order `off`,
+  `capacity`, `storage_full`, `no_cash` (materials), `no_inputs`, `no_cash` (labour); each one that
+  reduces `want` overwrites the reason. A cash-limited material purchase therefore usually reports
+  `no_inputs` (the purchase was reduced, then the stock check bound); `no_cash` survives only from
+  the labour check. Accepted for M1; M2 removes purchasing from manufacturing altogether
+  (`docs/design/m2-manufacturing-retail.md`), which makes the reasons unambiguous.
+- **`facility.set_recipe` creates zero lots** for every input and output of the recipe, so a
+  withdrawal before the first batch completes reads `insufficient` rather than `unknown_product`.
+  Zero lots satisfy every lot invariant.
+- **Zero-amount postings are skipped** (a zero ledger line is invalid): a zero `buildCost`, a batch
+  of zero value, a zero-cost withdrawal and a zero purchase total post nothing.
+- **Required fix (small):** `primaryOutput` throws a plain `Error` for a recipe without outputs; an
+  impossible state must throw `InvariantError('manufacturing.recipe_no_outputs')` (ARCHITECTURE.md
+  section 12).
 
 ## 6. Service (`MANUFACTURING_SERVICE: ServiceKey<ManufacturingApi>`)
 
@@ -135,11 +155,18 @@ interface ManufacturingApi {
 }
 ```
 
-`withdraw` (write; M1 caller: retail in `market`; M2: logistics): validates in the listed order;
-`quantity >= 1`; issues `quantity` from `outputs[productId]` with `cost = allocateMoney(value,
-[quantity, remaining])[0]`; posts `internalTransfer(cost, destinationAccount)` Dr `destinationAccount` /
-Cr 1210 with `source: 'manufacturing'`, `ref: { kind: 'facility', id }`; returns `{ quantity, cost }`.
+`withdraw` (write; M1 caller: retail in `market`; M2: logistics): issues `quantity` from
+`outputs[productId]` with `cost = allocateMoney(value, [quantity, remaining])[0]`; posts
+`internalTransfer(cost, destinationAccount)` Dr `destinationAccount` / Cr 1210 with
+`source: 'manufacturing'`, `ref: { kind: 'facility', id }`; returns `{ facilityId, productId, quantity, cost }`.
 Cost `0` (free goods) skips the posting. Reads go through `handle.state()`.
+
+Error codes as built (accepted; supersedes the union above), validated in this order on the
+read-only view so a rejected call declares no mutation: `unknown_facility`, `not_owner` (facility
+owner !== `ownerId`), `not_operating`, `unknown_product` (no finished lot for the product),
+`invalid_quantity` (not a safe integer >= 1; new code), `insufficient` (more than on hand). The
+posting precedes the lot mutation; a failed posting throws and poisons the world, so the pair is
+atomic from the caller's view.
 
 ## 7. Events
 

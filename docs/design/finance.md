@@ -134,6 +134,49 @@ Within a month-end tick the order is: overdraft accrual/settlement, then per loa
 payment, so the payment includes the month's interest and the ledger shows one accrual and one
 payment per loan per month.
 
+As built (M1 review, accepted):
+
+- **Companies, not credit records, drive the loop.** Step 1 iterates `sortedKeys(state.companies)`
+  filtered to companies that have a ledger, creating a missing `CreditState` on first use; this is
+  what makes companies founded after `init` (M2 subsidiaries, M3 entrants) work without a hook.
+- **Flags are re-checked after payments (step 4).** After the loan loop every company's flags are
+  recomputed from current cash, so a scheduled payment or the month-end overdraft settlement that
+  takes cash negative (or past the limit) is flagged the same tick. Invariant 4 is therefore exact
+  after every tick. With no bank in content only the overdrawn flag is maintained.
+- **No accrual and no payment on the draw day.** Both steps require `tick > drawnTick`: a loan drawn
+  on a month-end tick accrues its first (full) month and makes its first payment at the next month
+  end.
+- **Rates** are floats rounded to a `1e-6` grid at issue (`roundRate`, `RATE_GRID`), so
+  `0.04 + 0.035` is stored as `0.075`; ARCHITECTURE.md section 10 grid rule.
+- **Policy rate** comes from `EconomyApi.policyRate()`; the content fallback
+  (`content.economy.macro.policyRate`) applies only when the economy system is not registered
+  (finance unit tests). `DEFAULT_SYSTEMS` always registers economy.
+- **Zero or negative equity is always refused** (`insufficient_equity`) whatever `minEquity` says,
+  so leverage is never a division by zero or by a negative number.
+- **Reads of accounting** inside `FinanceApi` use accounting's exported pure `balanceSheet(getLedger(...))`
+  over `handle.state().accounting`: same function as `AccountingApi.balanceSheet`, no private copy.
+  Permitted for reads (ARCHITECTURE.md section 1); writes always go through the service.
+
+**Payment preview (M1 follow-up, code change required).** The UI currently recomputes the schedule
+and the month-end timing itself, which will drift. Finance exports, from its barrel, the pure
+function the phase itself uses:
+
+```ts
+interface PaymentPreview {
+  loanId: LoanId;
+  dueTick: number; // the next month-end tick strictly after max(tick - 1, drawnTick): when step 3 will run
+  principal: Money; // principalDue(outstanding, monthsRemaining)
+  interestAccrued: Money; // loan.accruedInterest today
+  interestProjected: Money; // interestFor(outstanding, rate incl. late penalty, dueTick - lastAccrualTick)
+  total: Money; // principal + interestAccrued + interestProjected
+  monthsRemaining: number;
+}
+function previewNextPayment(loan: DeepReadonly<Loan>, bank: DeepReadonly<Bank>, tick: number): PaymentPreview | null; // null for closed loans
+function amortisationSchedule(principal: Money, termMonths: number): Money[]; // already implemented; export it
+```
+
+`FinanceApi.nextPayment(loanId): PaymentPreview | null` wraps it for sim-internal callers (AI).
+
 ## 7. Service (`FINANCE_SERVICE: ServiceKey<FinanceApi>`; all reads via `handle.state()`)
 
 ```ts

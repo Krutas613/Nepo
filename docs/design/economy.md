@@ -111,6 +111,17 @@ Bounds hold by construction (`|imbalanceEma| ≤ 1` ⇒ `level ∈ [1 − κ, 1 
 the ADR for why the cascade of two first-order filters cannot oscillate. Floats are stored as plain
 `number`; `findNonFinite` guards NaN (division is guarded by `max(..., 1)`).
 
+As built (M1 review, accepted):
+
+- **Tick 0 does not relax.** `init` opens day 0 (level 1, reference = anchor, baseline demand); there
+  is no day −1 to close, so at tick 0 the `macro` phase runs 4.1 only. Relaxation starts at tick 1
+  from day 0's tallies.
+- **Clamps.** `x`, `imbalanceEma` and `level` are clamped to `[−1, 1]`, `[−1, 1]` and
+  `[1 − κ, 1 + κ]` after each update. The clamps are no-ops in real arithmetic; they absorb the last
+  ulp of the convex combinations so the invariant checks can be exact. A level that starts outside
+  the band (content `kappa` lowered between saves) is pulled onto the band edge in one step, and
+  that single step may exceed `2ακ`.
+
 ### 4.3 Demand response
 
 `g(r) = clamp(1 − ε (r − 1), 0, t.maxCapture)` with `r = price / referencePrice` (float) and
@@ -189,6 +200,19 @@ store's offer first; M1 has 0 or 1 offer):
    `demandRemaining = quantity(max(0, D − Σ sold_i))`.
 4. Return `{ sold, referencePrice, demandBefore: D, demandAfter: demandRemaining }`. No events
    (retail emits `store.sold`). Unknown market/product: `InvariantError('economy.unknown_market')`.
+   An offer whose `productId` differs from the clearing's product is a caller bug:
+   `InvariantError('economy.offer_product_mismatch')`.
+
+Sold bound (as built, accepted; the earlier "sold ≤ D" wording was wrong): a seller below the
+reference price has `g > 1`, so one clearing may sell more than `D`. The exact bound per clearing is
+`Σ sold ≤ floor(D × max_i g_i) ≤ floor(D × maxCapture)`, and `demandRemaining` floors at 0.
+
+**Preview correction (M1 follow-up, code change required).** `expectedCapture` /
+`expectedCaptureFor` were specified against `demandRemaining`, which is already depleted by the
+day's clearing whenever it is read between ticks (the only time the UI reads it), so the preview
+understates capture by exactly what was sold. The preview is redefined as the sole-seller estimate
+against the day's baseline: `floor(demandToday × g(price / referencePrice))`. `demandRemaining`
+stays in state for the clearing itself and is removed in schema v3 (`docs/design/m2-economy.md`).
 
 `buyRaw`: `purchasedToday += quantity`; emit `commodity.purchased { companyId, productId, quantity, unitPrice, total }`;
 return the quote. The **caller** posts `inventoryPurchase(total)` (manufacturing is the buyer and
@@ -212,11 +236,17 @@ No RNG in M1 (the `economy` stream exists but is not drawn from; M2 shocks will 
 which retail builds from `sortedKeys(stores)`. No `Math.pow/exp/log`. Content is read from
 `ctx.scenario.content`, never cached in module scope.
 
-## 8. Invariants qa will check (`checkEconomyInvariants(state: WorldState): EconomyInvariantViolation[]`)
+## 8. Invariants qa will check (`checkEconomyInvariants(state: { economy }, content?: ContentPack): EconomyInvariantViolation[]`)
+
+Signature as built (accepted): the checker needs only the economy slice, so it takes any object
+with an `economy` property (`world.state` qualifies) plus the optional content pack. With `content`
+the bands use the scenario's `kappa`s and `maxCapture`; without it the checker falls back to the
+widest admissible tunables (`kappa 0.5`, `maxCapture 3`). **qa must pass `content`** so the checks
+are exact.
 
 1. For every `ProductMarketState`: `1 − κ − 1e-9 ≤ level ≤ 1 + κ + 1e-9`; `|imbalanceEma| ≤ 1`;
-   `referencePrice ≥ 1`; `0 ≤ demandRemaining ≤ demandToday`; `soldToday ≤ demandToday × maxCapture + offers`
-   (practically `soldToday ≤ demandToday`, asserted exactly since `sold ≤ D` per clearing); `offeredToday ≥ 0`.
+   `referencePrice ≥ 1`; `0 ≤ demandRemaining ≤ demandToday`;
+   `soldToday ≤ floor(demandToday × maxCapture)`; `offeredToday ≥ 0`.
 2. For every `CommodityState`: `level` within `[1 − κ_c, 1 + κ_c]`; `unitPrice ≥ 1`.
 3. `macro.priceIndex > 0`, `0 ≤ policyRate ≤ 1`, `demandIndex > 0`.
 4. Sweep metrics (qa computes from per-tick state): `priceIndex` = mean over `(m,p)` of

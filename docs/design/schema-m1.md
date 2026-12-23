@@ -398,6 +398,22 @@ rebuild `income.byAccount` and `balance.byAccount` the same way; for every `entr
 changes. The step is idempotent on already-prefixed codes. Regression hashes regenerate once for v2
 (section 9) and this is part of the same regeneration.
 
+## 10a. As landed (M1 review, all accepted)
+
+The landed schema v2 differs from this request only by being stricter; the authoritative list is
+the REQ-002 outcome in `docs/schema-requests.md`. Rulings:
+
+- **Stricter minimums** (non-negative `Money` on costs, depreciation, WIP value, loan figures;
+  `referencePrice`/`unitPrice >= 1`; `priceIndex > 0`; `termMonths >= 1`; strictly ascending spread
+  tiers; one demand line per product per market): accepted. They encode what the design docs state.
+- **`Facility`/`FacilitySchema` and `Store`/`StoreSchema` name the runtime slice entities**; the
+  content definitions are `FacilityType`/`StoreFormat`. Accepted; this supersedes the M0 wording in
+  ARCHITECTURE.md section 15 that listed `Facility`/`Store` as content types.
+- **Integer-like key rule per record key schema**: every `z.record` key schema in state is a slug,
+  an entity id, an account code or `RecordKeySchema`, and `JsonValueSchema` object keys use
+  `RecordKeySchema`. Accepted as the way the rule in ARCHITECTURE.md section 2 is enforced; new
+  slices must follow it (composite keys such as `'fa_000012:steel'` are fine).
+
 ## 11. Scenario content (for `content`/`game-design`, not schema)
 
 `data/scenarios/vertical_slice.json`: `{ id: 'vertical_slice', name: 'Vertical slice', epochYear: 2000,

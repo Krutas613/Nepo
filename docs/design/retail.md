@@ -106,6 +106,24 @@ lot.quantity − sold_i])[0]`; issue `sold_i` from the lot; post `retailSale(rev
 COGS correctness: the shelf lot's value is exactly what manufacturing credited out of 1210 on
 transfer, so `Σ cogs + shelf value === Σ transfer cost` for the life of the store (ADR-012).
 
+As built (M1 review, accepted):
+
+- **Depreciation** uses the straight-line schedule `allocateMoney(cost, [1 × usefulLifeMonths])`
+  (`docs/design/accounting.md` section 4), identical to manufacturing; the `scaleMoney(cost, 1 / life)`
+  wording in step 7 is superseded.
+- **`unmetToday` is set only for lines that made an offer** (`lot.quantity > 0` at clearing time).
+  A line that is empty before the clearing makes no offer and keeps `unmetToday = 0`, so an empty
+  shelf does not show as a stockout. This matches step 4 as written and is accepted for M1; it is a
+  known gap closed in M2, where the clearing returns the market's unserved demand and retail assigns
+  it to empty lines too (`docs/design/m2-manufacturing-retail.md`).
+- **Receipts.** The lot helper rejects a receipt with `q < 0`, `cost < 0` or a cost without units
+  (`InvariantError('retail.bad_receipt')`), mirroring manufacturing's `lot_bad_receipt`.
+- **`RetailApi.receive` validation order**: `unknown_store`, `not_operating`, `no_shelf_line`,
+  `over_capacity`.
+- **Unsorted `Object.values` in `shelfUnits`/`shelfValue`** is tolerated: both are sums of integers,
+  which no iteration order can change (ARCHITECTURE.md section 2, exception for commutative integer
+  reductions). Anything touching floats, RNG, emits, postings or ID issue must use `sortedKeys`.
+
 ## 6. Service (`RETAIL_SERVICE: ServiceKey<RetailApi>`)
 
 ```ts
@@ -144,7 +162,11 @@ No RNG in M1 (shrinkage is deterministic `floor`). All iteration via `sortedKeys
 built in that order and the economy sums floats in offer order. `cash` is read from accounting when
 needed. Content from `ctx.scenario.content` only.
 
-## 9. Invariants qa will check (`checkRetailInvariants(state: WorldState)`)
+## 9. Invariants qa will check (`checkRetailInvariants(state: { retail; accounting }, content?: ContentPack)`)
+
+Signature as built (accepted): `world.state` satisfies the first parameter; pass the scenario
+content to enable the capacity and depreciation checks (they are format data and are skipped
+without it). **qa must pass `content`.**
 
 1. Every shelf lot: `quantity >= 0`, `value >= 0`, `received − issued === quantity`,
    `quantity === 0 ⇒ value === 0`; `shrunk <= issued`.

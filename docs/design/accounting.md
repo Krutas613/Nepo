@@ -85,6 +85,18 @@ Spend classes (ADR-014): `capex`, `inventoryPurchase`, `productionStart` (labour
 `loan.repay` are discretionary (caller checks `cash >= amount` first); `cashPurchase(OPEX_*)`,
 `depreciation`, `interestAccrual`, scheduled `loanRepayment`, `inventoryWriteOff` are non-discretionary.
 
+In code (as built, accepted) this is `SPEND_CLASS` (a frozen record keyed by posting kind:
+`capex`, `inventoryPurchase`, `productionStart`, `loanRepaymentRequested` discretionary;
+`operatingCost`, `depreciation`, `interestAccrual`, `loanRepaymentScheduled`, `inventoryWriteOff`
+non-discretionary) and `canSpend(spendClass, cash, amount): boolean` (`non_discretionary || cash >= amount`).
+Every affordability check in a domain system goes through `canSpend`; new posting kinds add a key
+here rather than an ad hoc comparison.
+
+Zero amounts (as built, accepted): a ledger line of 0 is invalid, so builders omit a zero leg where
+the entry still balances (`cashSale`/`retailSale` with `cogs 0`; `productionStart` with
+`materials 0` **or** `labor 0`: a recipe without inputs has only the labour leg) and callers skip
+the posting altogether when the whole entry would be zero.
+
 Builders are reachable as `accounting.payroll(...)` from the sim root or by name from
 `@nepo/sim/accounting` (ARCHITECTURE.md section 1 public-surface policy); their generic names are
 intentional and will not be prefixed.
@@ -135,6 +147,26 @@ presented positive by negating credit-normal figures.
   fractional remainders, ties to the lowest index; sign-aware for negative totals. Property:
   `Σ result === total`, `|result_i - raw_i| < 1`.
 
+### Straight-line schedule (THE depreciation rule; M1 review)
+
+Every depreciable asset (facility, store, warehouse, later anything else) uses one schedule:
+`allocateMoney(cost, [1 × usefulLifeMonths])`, i.e. exactly `usefulLifeMonths` monthly charges that
+differ by at most one minor unit and sum to `cost`. With `base = trunc(cost / life)` and
+`r = cost − base × life`, charge `k` (0-based) is `base + (k < r ? 1 : 0)`, so the cumulative amount
+after `k` charges is `k × base + min(k, r)`. The charge at a month end is the amount that takes
+`accumulated` to the next cumulative boundary above it (no month counter is stored), and 0 once
+`accumulated >= cost`. Rounding each month independently with `scaleMoney(cost, 1 / life)` is
+**not** allowed: it ends a month early or late for some costs.
+
+Manufacturing and retail each implement this today (`nextDepreciationCharge`, `depreciationCharge`)
+by building the whole array every month. From M2 accounting exports the single implementation in
+closed form, and every system calls it:
+
+```ts
+/** Next monthly straight-line charge; 0 when fully depreciated or cost <= 0. O(1). */
+function straightLineCharge(cost: Money, usefulLifeMonths: number, accumulated: Money): Money;
+```
+
 ## 5. Period close in the `close` phase
 
 ```
@@ -180,6 +212,21 @@ engine's foreign-write check for a caller that only queried (ARCHITECTURE.md sec
 keeps no state of its own. Iteration inside accounting uses `Object.keys(x).sort()` or the engine's
 `sortedKeys`; both are the same UTF-16 code-unit order, and the ledger's pure functions may use the
 former so they stay independent of the engine.
+
+As built (M1 review, accepted):
+
+- **Query results are copies.** `balanceSheet` and `latestReport` return fresh objects, so a caller
+  can never alias the slice through a query. `latestReport` copies a whole report (two `byAccount`
+  records): call it once per entity per decision, not in a loop.
+- **Live balance sheet versus the year report.** The `year` report is built before the closing
+  entry, so its `balance.byAccount[3100]` excludes the year's result (still in 4-7xxx), while a live
+  `balanceSheet` read after the close shows it inside 3100. `equity`, `assets` and `liabilities`
+  agree; consumers compare those totals across a year boundary, never `byAccount[3100]`.
+- **Opening capital by scenario index is fragile** (`accountingSystem.init` matches
+  `scenario.companies[i]` to the i-th company in `sortedKeys`). It is correct only while every
+  company at `init` is a scenario company in array order. Schema v3 adds `Company.scenarioIndex`
+  and accounting reads the scenario entry through it; companies founded later are capitalised by
+  whoever founds them (`docs/design/m2-accounting-subsidiaries.md` section 3).
 
 Tests: posting validation table (one case per error code); fast-check property generating random
 balanced entries over the standard chart for 1-3 entities and asserting all invariants after each post
