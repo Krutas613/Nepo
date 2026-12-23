@@ -29,6 +29,7 @@ import {
 import { usePlayerId } from '../sim/queries-hooks.js';
 import { arrayShallowEqual } from '../sim/selectors.js';
 import { BuildForm } from './BuildForm.js';
+import { productionFields } from './formState.js';
 import { CommandStatus, useCommand } from './useCommand.js';
 
 function tableColumns(content: ContentPack, state: WorldState): Column<FacilityId>[] {
@@ -144,10 +145,17 @@ function ProductionForm({ facilityId }: { facilityId: FacilityId }): ReactElemen
   const type = content.facilityTypes[typeId as keyof ContentPack['facilityTypes']];
   if (type === undefined) return null;
   const recipes = Object.values(content.recipes).filter((r) => r.facilityType === type.id);
-  // A new plant has nothing set: suggest its only recipe at full capacity.
-  const unset = recipeNow === '' && targetNow === '0';
-  const recipeValue = recipeDraft ?? (unset ? (recipes[0]?.id ?? '') : recipeNow);
-  const targetText = targetDraft ?? (unset ? String(type.capacity) : targetNow);
+  const {
+    recipe: recipeValue,
+    target: targetText,
+    idle,
+  } = productionFields({
+    recipeNow,
+    targetNow,
+    recipeDraft,
+    targetDraft,
+    capacity: type.capacity,
+  });
   const target = parseIntText(targetText);
   const recipe = recipes.find((r) => r.id === recipeValue);
   const changed = recipeValue !== recipeNow || (target !== null && String(target) !== targetNow);
@@ -205,7 +213,9 @@ function ProductionForm({ facilityId }: { facilityId: FacilityId }): ReactElemen
         value={targetText}
         invalid={target === null}
         onChange={setTargetDraft}
-        hint={`Capacity ${formatQty(type.capacity)}. 0 switches production off.`}
+        hint={`Capacity ${formatQty(type.capacity)}. 0 switches production off.${
+          idle && recipeValue === '' ? ' Choosing a recipe fills in full capacity.' : ''
+        }`}
       />
       <Button type="submit" variant="primary" disabled={!changed || target === null}>
         Apply production settings

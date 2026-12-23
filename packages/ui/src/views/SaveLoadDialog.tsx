@@ -10,6 +10,7 @@ import {
   type SaveMeta,
 } from '../sim/saves.js';
 import { downloadText } from '../util/download.js';
+import { saveListNotices } from './formState.js';
 import { useRecoveryExport } from './useRecoveryExport.js';
 
 export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): ReactElement {
@@ -130,6 +131,12 @@ export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): R
     });
   };
 
+  const notices = saveListNotices({
+    problem,
+    message: message?.text ?? null,
+    count: saves.length,
+  });
+
   return (
     <Dialog open={props.open} onClose={props.onClose} title="Save / load" width={600}>
       <div className="form">
@@ -169,12 +176,12 @@ export function SaveLoadDialog(props: { open: boolean; onClose: () => void }): R
 
       <h3 className="subhead">Saved games</h3>
       {store.storage === null && <p className="note">{STORE_UNAVAILABLE_TEXT}</p>}
-      {problem !== null && (
+      {notices.problem !== null && (
         <p className="form-status neg" role="alert">
-          {problem}
+          {notices.problem}
         </p>
       )}
-      {store.storage !== null && saves.length === 0 && <p className="note">No saved games yet.</p>}
+      {store.storage !== null && notices.empty && <p className="note">No saved games yet.</p>}
       <ul className="save-list">
         {saves.map((s) => (
           <li key={s.slot}>

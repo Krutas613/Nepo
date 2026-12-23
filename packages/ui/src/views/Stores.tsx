@@ -39,6 +39,7 @@ import {
 import { usePlayerId } from '../sim/queries-hooks.js';
 import { arrayShallowEqual } from '../sim/selectors.js';
 import { BuildForm } from './BuildForm.js';
+import { restockFields } from './formState.js';
 import { CommandStatus, useCommand } from './useCommand.js';
 
 /** Products this store may stock, plus any it already has a shelf for. */
@@ -270,11 +271,17 @@ function RestockForm(props: { storeId: StoreId; productId: ProductId }): ReactEl
       )
     );
   });
-  // Suggest a source and a full shelf only while nothing has been set; otherwise show what is set.
-  const source =
-    sourceDraft ?? (settings === null ? (sources[0] ?? '') : (settings.sourceFacilityId ?? ''));
-  const targetText =
-    targetDraft ?? String(settings === null ? (format?.shelfCapacity ?? 0) : settings.targetStock);
+  const {
+    source,
+    target: targetText,
+    idle,
+  } = restockFields({
+    settings,
+    sourceDraft,
+    targetDraft,
+    defaultSource: sources[0] ?? '',
+    capacity: format?.shelfCapacity ?? 0,
+  });
   const target = parseIntText(targetText);
 
   return (
@@ -316,7 +323,11 @@ function RestockForm(props: { storeId: StoreId; productId: ProductId }): ReactEl
         value={targetText}
         invalid={target === null}
         onChange={setTargetDraft}
-        hint={`Shelf capacity ${formatQty(format?.shelfCapacity ?? 0)} across all products. Restocks every morning.`}
+        hint={`Shelf capacity ${formatQty(format?.shelfCapacity ?? 0)} across all products. Restocks every morning.${
+          idle && source === '' && sources.length > 0
+            ? ' Choosing a source fills in a full shelf.'
+            : ''
+        }`}
       />
       <Button type="submit" variant="primary" disabled={target === null}>
         Set restocking
@@ -450,7 +461,7 @@ function tableColumns(
     },
     num('stock', 'Stock', '80px', (s) => <Qty value={shelfUnits(s)} />),
     num('sold', 'Sold', '80px', (s) => <Qty value={sum(s, (l) => l.soldToday)} />),
-    num('unserved', 'Unserved', '80px', (s) => <Qty value={unserved.get(s.id) ?? 0} />),
+    num('unserved', 'Unserved', '100px', (s) => <Qty value={unserved.get(s.id) ?? 0} />),
     num('rev', 'Revenue last day', '170px', (s) => <Money value={sum(s, (l) => l.revenueToday)} />),
   ];
 }

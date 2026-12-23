@@ -109,7 +109,7 @@ describe('migration from localStorage', () => {
 });
 
 describe('storage error messages', () => {
-  it.each([quota(), new StoreUnavailableError(), new Error('boom'), null])(
+  it.each([quota(), new Error('boom'), null])(
     'tells the player to export and delete old saves (%s)',
     (error) => {
       expect(saveErrorText(error)).toContain('Export');

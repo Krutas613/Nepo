@@ -28,7 +28,8 @@ export const MAX_SLOT_NAME = 32;
 
 const ADVICE = 'Export this game to a file (Export snapshot), then delete old saves and try again.';
 export const STORE_FULL_TEXT = `Browser storage is full. ${ADVICE}`;
-export const STORE_UNAVAILABLE_TEXT = `Browser storage is unavailable. ${ADVICE}`;
+export const STORE_UNAVAILABLE_TEXT =
+  'Browser storage is unavailable. Export this game to a file (Export snapshot) to keep it.';
 
 export class StoreUnavailableError extends Error {
   override readonly name = 'StoreUnavailableError';
