@@ -25,7 +25,7 @@ Directory ownership and model assignments are in `BUILD_INSTRUCTIONS.md` §5; ag
 ## Commands
 
 - `pnpm install` — install workspace.
-- `pnpm check` — typecheck + lint + tests (the merge gate).
+- `pnpm check` — typecheck + lint + format check + tests (the merge gate).
 - `pnpm test` — all Vitest projects.
 - `pnpm sweep -- --seeds 5 --years 5` — headless invariant sweep (`packages/sim-tests`).
 - `pnpm --filter @nepo/ui dev` — UI dev server.
