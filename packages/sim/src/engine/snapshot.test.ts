@@ -1,14 +1,20 @@
 import { describe, expect, it } from 'vitest';
+import { accountingSystem } from '../accounting/index.js';
 import {
   InvariantError,
   SCHEMA_VERSION,
   SMOKE_SCENARIO,
   SnapshotError,
   SnapshotSchema,
+  VERTICAL_SLICE_SCENARIO,
+  bankId,
   companyId,
+  loanId,
+  money,
+  productId,
   type Snapshot,
 } from '../schema/index.js';
-import { hashState } from './hash.js';
+import { hashState, hashValue } from './hash.js';
 import { migrateSnapshot } from './migrations.js';
 import { ENGINE_VERSION, restore, snapshot } from './snapshot.js';
 import type { AnySystem } from './system.js';
@@ -16,6 +22,10 @@ import { chaosSystem } from './testkit.js';
 import { createWorld, step, submit, type World } from './world.js';
 
 const SYSTEMS: readonly AnySystem[] = [chaosSystem];
+
+function jsonCopy<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
 
 function run(world: World, ticks: number): string[] {
   const hashes: string[] = [];
@@ -44,6 +54,17 @@ function invariantCode(fn: () => unknown): string {
     return (e as InvariantError).code;
   }
   throw new Error('expected a throw');
+}
+
+/** The save with `hash` recomputed, to reach the checks behind it. */
+function rehashed<T extends { state: unknown }>(snap: T): T {
+  return { ...snap, hash: hashValue(snap.state) };
+}
+
+/** The save as written before `scenarioHash` and `systems` existed. */
+function withoutNewFields(snap: Snapshot): Snapshot {
+  const { scenarioHash: _hash, systems: _systems, ...old } = snap;
+  return old;
 }
 
 describe('snapshot', () => {
@@ -75,6 +96,14 @@ describe('snapshot', () => {
       systems: SYSTEMS,
     });
     expect(snapshot(renamed).hash).toBe(snapshot(world).hash);
+    expect(snapshot(renamed).scenarioHash).not.toBe(snapshot(world).scenarioHash);
+  });
+
+  it('writes the scenario hash and the registered system ids in SYSTEM_ORDER', () => {
+    const systems = [chaosSystem, accountingSystem];
+    const snap = snapshot(createWorld({ seed: 5, scenario: SMOKE_SCENARIO, systems }));
+    expect(snap.scenarioHash).toBe(hashValue(SMOKE_SCENARIO));
+    expect(snap.systems).toEqual(['core', 'accounting', 'ai']);
   });
 
   it('mutating a snapshot does not reach the live world', () => {
@@ -193,21 +222,143 @@ describe('restore errors', () => {
     expect(snapshotCode(() => restore(null, []))).toBe('invalid');
     const snap = base() as unknown as { state: Record<string, unknown> };
     snap.state['extra'] = 1;
-    expect(snapshotCode(() => restore(snap, []))).toBe('invalid');
+    expect(snapshotCode(() => restore(rehashed(snap), []))).toBe('invalid');
   });
 
-  it('scenario_mismatch when the saved scenario has another epoch (scenario is not hashed)', () => {
+  it('scenario_mismatch when the saved scenario has another epoch', () => {
     const snap = base();
     snap.scenario.epochYear = 1990;
+    snap.scenarioHash = hashValue(snap.scenario);
     expect(snapshotCode(() => restore(snap, []))).toBe('scenario_mismatch');
   });
 
   it('missing_slice and system validation apply on restore', () => {
-    // `base()` has no systems, so its state has no `ai` slice.
-    expect(invariantCode(() => restore(base(), SYSTEMS))).toBe('restore.missing_slice');
+    // `base()` has no systems, so its state has no `ai` slice; only a save without `systems` gets here.
+    expect(invariantCode(() => restore(withoutNewFields(base()), SYSTEMS))).toBe(
+      'restore.missing_slice',
+    );
     const withAi = snapshot(createWorld({ seed: 1, scenario: SMOKE_SCENARIO, systems: SYSTEMS }));
     const closer: AnySystem = { ...(chaosSystem as AnySystem), phases: { close: () => undefined } };
     expect(invariantCode(() => restore(withAi, [closer]))).toBe('systems.close_reserved');
+  });
+});
+
+describe('save integrity (ARCHITECTURE.md section 11)', () => {
+  function save(systems: readonly AnySystem[] = SYSTEMS): Snapshot {
+    const world = createWorld({ seed: 9, scenario: VERTICAL_SLICE_SCENARIO, systems });
+    run(world, 5);
+    return snapshot(world);
+  }
+
+  it('the hash covers the state as stored, before any migration', () => {
+    let migrations = 0;
+    const table = {
+      1: (s: unknown) => {
+        migrations += 1;
+        return s;
+      },
+    };
+    const old = { ...save(), schemaVersion: 1 };
+    expect(restore(old, SYSTEMS, { migrations: table }).state).toEqual(old.state);
+    expect(migrations).toBe(1);
+    const tampered = { ...old, state: { ...old.state, tick: 6 } };
+    expect(snapshotCode(() => restore(tampered, SYSTEMS, { migrations: table }))).toBe(
+      'hash_mismatch',
+    );
+    expect(migrations).toBe(1);
+  });
+
+  it('a raw state that cannot be canonicalised is invalid', () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic['self'] = cyclic;
+    for (const state of [undefined, { tick: NaN }, { tick: undefined }, cyclic]) {
+      expect(snapshotCode(() => restore({ ...save(), state }, SYSTEMS))).toBe('invalid');
+    }
+  });
+
+  it('scenario_hash_mismatch when a valid scenario was edited', () => {
+    const snap = save();
+    snap.scenario.content.products[productId('bread')]!.basePrice = money(2500);
+    expect(snapshotCode(() => restore(snap, SYSTEMS))).toBe('scenario_hash_mismatch');
+  });
+
+  it('hashes the stored scenario, not the parsed one with defaults filled in', () => {
+    const { content: _content, ...stored } = jsonCopy(SMOKE_SCENARIO);
+    const snap = snapshot(createWorld({ seed: 1, scenario: SMOKE_SCENARIO, systems: [] }));
+    const world = restore({ ...snap, scenario: stored, scenarioHash: hashValue(stored) }, []);
+    expect(world.scenario).toEqual(SMOKE_SCENARIO);
+  });
+
+  it('systems_mismatch names the missing and the unexpected systems', () => {
+    const snap = save([accountingSystem]);
+    try {
+      restore(snap, SYSTEMS);
+      expect.unreachable();
+    } catch (e) {
+      expect(e).toBeInstanceOf(SnapshotError);
+      expect(e).toMatchObject({
+        code: 'systems_mismatch',
+        details: { missing: ['accounting'], unexpected: ['ai'] },
+      });
+    }
+    expect(snapshotCode(() => restore(snap, []))).toBe('systems_mismatch');
+    expect(snapshotCode(() => restore(snap, [accountingSystem, chaosSystem]))).toBe(
+      'systems_mismatch',
+    );
+  });
+
+  it('ignores the order of the saved and the registered systems', () => {
+    const snap = save([accountingSystem, chaosSystem]);
+    const reordered = { ...snap, systems: [...snap.systems!].reverse() };
+    expect(restore(reordered, [chaosSystem, accountingSystem]).state).toEqual(snap.state);
+  });
+
+  it('content_reference when the state uses an id its content does not define', () => {
+    const snap = save();
+    snap.state.finance.loans[loanId('ln_000001')] = {
+      id: loanId('ln_000001'),
+      borrowerId: companyId('co_000001'),
+      bankId: bankId('gone_bank'),
+      principal: money(1),
+      outstanding: money(1),
+      accruedInterest: money(0),
+      annualRate: 0.1,
+      termMonths: 12,
+      monthsRemaining: 12,
+      drawnTick: 0,
+      lastAccrualTick: 0,
+      missedPayments: 0,
+      consecutiveMissed: 0,
+      status: 'active',
+    };
+    try {
+      restore(rehashed(snap), SYSTEMS);
+      expect.unreachable();
+    } catch (e) {
+      expect(e).toBeInstanceOf(SnapshotError);
+      expect(e).toMatchObject({
+        code: 'content_reference',
+        details: { paths: ['$.finance.loans.ln_000001.bankId'] },
+      });
+    }
+  });
+
+  it('a save without the new fields loads with those two checks skipped', () => {
+    const old = withoutNewFields(save());
+    expect(old).not.toHaveProperty('systems');
+    old.scenario.name = 'edited';
+    const world = restore(old, [chaosSystem, accountingSystem]);
+    expect(world.state).toEqual(old.state);
+    expect(snapshot(world)).toMatchObject({ systems: ['core', 'accounting', 'ai'] });
+  });
+
+  it('does not freeze or change its input', () => {
+    const snap = save();
+    const copy = jsonCopy(snap);
+    restore(snap, SYSTEMS);
+    expect(snap).toEqual(copy);
+    expect(Object.isFrozen(snap.scenario)).toBe(false);
+    expect(Object.isFrozen(snap.scenario.content.products)).toBe(false);
   });
 });
 

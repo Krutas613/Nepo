@@ -146,8 +146,8 @@ On `isMonthStart`: roll `stats`. Then per facility in `sortedKeys`:
    `qty_j = floor(batches × line.quantity × (1000 + batch.yieldPerMille) / 1000)`; cost split by
    `allocateMoney(value, weights)` as M1; receive with `qualityPoints = qty_j × batch.unitQuality`;
    `productionComplete(value)`; `tally[product].produced += qty_j`.
-3. **Plan** as M1 (`off`, `capacity`, `storage_full`), with yield-adjusted output quantities for
-   the storage test.
+3. **Plan** as M1 (`off`, capacity limit without a reason, `storage_full` over every output), with
+   yield-adjusted output quantities for the storage test.
 4. **Start from stock.** `want = min(want, floor(inputs[p].quantity / line.quantity))` over the
    inputs (`no_inputs`). Tech of the recipe's track: `T = levels[level − 1]` of the root (zero
    bonuses at level 0 or `techTrack: null`). Labour per batch

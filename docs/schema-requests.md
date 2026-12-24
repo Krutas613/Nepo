@@ -6,6 +6,26 @@ Only the `schema` agent edits `packages/sim/src/schema`. Every other agent reque
 
 <!-- newest first: date, schema version, summary -->
 
+- 2026-12-23, schema v2 (no bump, additive): save-integrity envelope fields (REQ-005 part (a), first
+  half; ARCHITECTURE.md section 11).
+  - **New:** `scenarioHash?: string` (16 hex characters, like `hash`) and `systems?: SystemId[]` on
+    `Snapshot` and `SnapshotEnvelope`, checked by both schemas. Both are optional, so saves written
+    before this change still load. They sit outside `state`: `hashState` and regression hashes are
+    unchanged. An explicit `undefined` or `null` is rejected; leave the key out instead.
+  - `systems` is checked for known ids only, not for order or duplicates. The envelope is parsed
+    before migrations run, so an order rule would make v2 saves unreadable once ADR-017 reorders
+    `SYSTEM_ORDER`. `restore` compares it with the registered systems.
+  - Migration notes: none for `state`. The fields become required in v3 (REQ-005 part (b)); v2 saves
+    without them must still load then, so the envelope read before migration has to keep them optional.
+  - Builds older than this change reject a save that has the new keys as `invalid` (the envelope is a
+    strict object).
+  - **Engine action required:** `snapshot()` writes both fields; `restore()` verifies them when
+    present (`scenario_hash_mismatch`, `systems_mismatch`). Hash the scenario from the raw input, not
+    `envelope.data.scenario`: parsing fills in validator defaults, so once v3 adds content defaults
+    the parsed scenario of an intact v2 save would no longer match its stored hash. `SnapshotError`
+    codes are plain strings, so the new codes need no schema change.
+  - Not included: `checkContentReferences(state, content)`, still open in REQ-005 part (a).
+
 - 2026-11-08, **schema v2 (BREAKING, `SCHEMA_VERSION` 1 -> 2)**: Milestone 1 (REQ-002 per
   `docs/design/schema-m1.md`, plus REQ-004).
   - **Breaking for code:** `AccountCode` is stored letter-prefixed (`'a1000'`,
@@ -53,8 +73,8 @@ Only the `schema` agent edits `packages/sim/src/schema`. Every other agent reque
     Steps 2 and 3 are idempotent (prefixed codes are left alone; existing `a1205`/`a1230` accounts are
     kept). Step 1 is safe only because the step runs on v1 states alone (never re-run it on v2 data).
     Per-entity sum of balances is unchanged (new accounts are 0). The result must pass
-    `SnapshotSchema`; the hash comparison is skipped because a migration ran (ARCHITECTURE.md
-    section 11).
+    `SnapshotSchema`. (Since the M1 save-integrity follow-up the hash is compared with the raw v1
+    state before this step runs, and the step refuses a state that already has prefixed codes.)
 
   - **Follow-ups (other owners):** engine: `MIGRATIONS[1]` above; `createWorld` installs copies of
     `EMPTY_TYPED_SLICES[id]` for every typed domain slice whose system is not registered; tests that
@@ -126,6 +146,13 @@ Only the `schema` agent edits `packages/sim/src/schema`. Every other agent reque
   required; migration note v2 -> v3 in section 7 of the document.
 - Consumers affected: every sim module, ui (restock command, rejections, events), tools, sim-tests
   (regression hashes regenerate once).
+- **Status (schema, 2026-12-23):** part (a) accepted and partly landed: `scenarioHash` and `systems`
+  are in (see changelog; the three error codes need no type). `checkContentReferences` and all of
+  part (b) are still open.
+- **Status (engine, 2026-12-23):** `restore` runs the whole section 11 sequence. Because
+  `checkContentReferences` is not in schema yet, the engine carries it with the specified signature in
+  `packages/sim/src/engine/content-references.ts` (not exported from the barrel). **Still asked of
+  schema:** take it over with its test, extend it with the v3 ids, and tell engine to drop its copy.
 - Also resolves REQ-003: architect recommends **decline** in favour of `City.segmentShares` and
   `City.priceLevel` (schema-m2.md section 8).
 

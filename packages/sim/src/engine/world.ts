@@ -60,6 +60,7 @@ import {
 export interface World {
   /** Live state. Outside the engine treat it as read-only. */
   readonly state: WorldState;
+  /** Deep-frozen private copy: content cannot change at run time (ARCHITECTURE.md section 11). */
   readonly scenario: Scenario;
   /** In `SYSTEM_ORDER`; always starts with the built-in `core` system. */
   readonly systems: readonly AnySystem[];
@@ -352,10 +353,20 @@ function submitInternal(
 // Construction
 // -------------------------------------------------------------------------------------------------
 
+/** Recursively freezes plain data in place. */
+function deepFreeze(value: unknown): void {
+  if (typeof value !== 'object' || value === null) return;
+  for (const child of Object.values(value)) deepFreeze(child);
+  Object.freeze(value);
+}
+
 /**
  * Builds a world around `state`. With `runInit`, runs `init` for every system in `SYSTEM_ORDER`
  * (assigning slices) and creates each system's service right after its init, so `InitContext.services`
  * holds the services of earlier systems. Without it (restore), only services are created.
+ *
+ * `scenario` must be a validated copy private to the world: it is deep-frozen here, so a system that
+ * writes to content throws instead of silently changing play.
  */
 export function buildWorld(
   state: WorldState,
@@ -363,6 +374,7 @@ export function buildWorld(
   systems: readonly AnySystem[],
   runInit: boolean,
 ): World {
+  deepFreeze(scenario);
   const ordered = orderSystems(systems);
   const internals: WorldInternals = {
     inStep: false,

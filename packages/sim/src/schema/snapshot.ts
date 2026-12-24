@@ -6,6 +6,7 @@
  */
 import { z } from 'zod';
 import { ScenarioSchema, type Scenario } from './scenario.js';
+import { SystemIdSchema, type SystemId } from './system.js';
 import { WorldStateSchema, type WorldState } from './world.js';
 
 /**
@@ -31,6 +32,17 @@ export interface Snapshot {
    * rejects `scenario.epochYear !== state.epochYear` (`SnapshotError('scenario_mismatch')`).
    */
   scenario: Scenario;
+  /**
+   * Hash of `canonicalJson(scenario)` at write time, by the same function as `hash`. Always written;
+   * absent only in saves older than the field. Verify it against the scenario **as stored**: the
+   * parsed one has validator defaults filled in and may hash differently.
+   */
+  scenarioHash?: string;
+  /**
+   * Ids of the systems registered when the save was written, in the `SYSTEM_ORDER` of that build.
+   * Always written; absent only in saves older than the field. The validator does not check order.
+   */
+  systems?: SystemId[];
   /** Self-contained: seed, tick, rng streams and pending commands are inside. */
   state: WorldState;
 }
@@ -46,15 +58,23 @@ export interface SnapshotEnvelope {
    * make old envelopes unreadable before any migration runs; such a change needs an ADR first.
    */
   scenario: Scenario;
+  /** See `Snapshot.scenarioHash`. */
+  scenarioHash?: string;
+  /** See `Snapshot.systems`. */
+  systems?: SystemId[];
   state: unknown;
 }
+
+const HashSchema = z.string().regex(/^[0-9a-fA-F]{16}$/, 'expected 16 hex characters');
 
 const envelopeShape = {
   format: z.literal(SNAPSHOT_FORMAT),
   schemaVersion: z.int().min(1),
   engineVersion: z.string(),
-  hash: z.string().regex(/^[0-9a-fA-F]{16}$/, 'expected 16 hex characters'),
+  hash: HashSchema,
   scenario: ScenarioSchema,
+  scenarioHash: HashSchema.exactOptional(),
+  systems: z.array(SystemIdSchema).exactOptional(),
 };
 
 /** Validates only the envelope; `state` is passed through untouched. */

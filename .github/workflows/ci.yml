@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [smoke, vertical, human]
+        scenario: [smoke, vertical, human, fuzz]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -56,3 +56,5 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm sweep -- --seeds 5 --years 5 --scenario ${{ matrix.scenario }}
+      # A short pass with the slice-ownership check, which is too slow for the full sweep.
+      - run: pnpm sweep -- --seeds 1 --years 1 --scenario ${{ matrix.scenario }} --check-ownership

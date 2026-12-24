@@ -169,6 +169,37 @@ describe('createWorld', () => {
     expect(WorldStateSchema.safeParse(world.state).success).toBe(true);
   });
 
+  it('deep-freezes a private copy of the scenario, on createWorld and on restore', () => {
+    const mine = JSON.parse(
+      JSON.stringify(VERTICAL_SLICE_SCENARIO),
+    ) as typeof VERTICAL_SLICE_SCENARIO;
+    const world = createWorld({ seed: 1, scenario: mine, systems: [] });
+    const thawed = (value: unknown): boolean =>
+      typeof value === 'object' &&
+      value !== null &&
+      (!Object.isFrozen(value) || Object.values(value).some(thawed));
+    const anyFrozen = (value: unknown): boolean =>
+      typeof value === 'object' &&
+      value !== null &&
+      (Object.isFrozen(value) || Object.values(value).some(anyFrozen));
+    expect(thawed(world.scenario)).toBe(false);
+    expect(thawed(restore(snapshot(world), []).scenario)).toBe(false);
+    expect(anyFrozen(mine)).toBe(false);
+  });
+
+  it('a system that writes to content throws, without any debug flag', () => {
+    const vandal = probe('ai', {
+      production(ctx) {
+        const products = ctx.scenario.content.products as Record<string, { basePrice: number }>;
+        products['bread']!.basePrice += 1;
+      },
+    });
+    const world = createWorld({ seed: 1, scenario: VERTICAL_SLICE_SCENARIO, systems: [vandal] });
+    expect(() => step(world)).toThrow(TypeError);
+    expect(isWorldPoisoned(world)).toBe(true);
+    expect(world.scenario).toEqual(VERTICAL_SLICE_SCENARIO);
+  });
+
   it('rejects invalid seeds, scenarios and system sets', () => {
     expect(codeOf(() => createWorld({ seed: -1, scenario: EMPTY_SCENARIO, systems: [] }))).toBe(
       'world.invalid_seed',

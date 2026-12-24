@@ -47,6 +47,12 @@ export interface MarketOffer {
 export interface MarketClearing {
   /** Aligned with the offers; `sold[i] <= offers[i].quantity`. */
   sold: readonly Quantity[];
+  /**
+   * Aligned with the offers: the demand at offer i's own price that its stock could not serve,
+   * `floor(D g_i w_i / W) - sold_i` before the spill pass. `> 0` only if the offer sold out; shares
+   * are not double counted across offers. Retail uses it for `unmetToday` and the stockout flag.
+   */
+  unfilled: readonly Quantity[];
   /** Today's reference price. */
   referencePrice: Money;
   /** `demandRemaining` before this clearing. */
@@ -71,7 +77,10 @@ export interface EconomyApi {
   referencePrice(marketId: MarketId, productId: ProductId): Money;
   /** Baseline demand left today (decremented by clearings). */
   demandRemaining(marketId: MarketId, productId: ProductId): Quantity;
-  /** `floor(demandRemaining x g(price / referencePrice))`; preview, no side effects. */
+  /**
+   * `floor(demandToday x g(price / referencePrice))`: sole-seller estimate against the day's
+   * baseline; preview, no side effects. Also the most one store can sell in a day at `price`.
+   */
   expectedCapture(marketId: MarketId, productId: ProductId, price: Money): Quantity;
   /** Today's commodity quote. `InvariantError('economy.unknown_commodity')` if unknown. */
   quoteRaw(productId: ProductId, quantity: Quantity): RawQuote;

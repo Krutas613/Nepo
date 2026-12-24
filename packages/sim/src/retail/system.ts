@@ -49,12 +49,13 @@ import {
   createStore,
   depreciationCharge,
   freeCapacity,
+  hasMarketDemand,
   newShelfLine,
+  ownEntry,
   applyShrinkage,
   resetDay,
   restockQuantity,
   settleSale,
-  unmetDemand,
   type ReadonlyStoreFormat,
 } from './store.js';
 
@@ -100,11 +101,11 @@ function applyCommand(ctx: Ctx, command: Command, svc: Services): void {
   switch (command.type) {
     case 'store.build': {
       const { companyId, storeFormatId, cityId } = command.payload;
-      const city = content.cities[cityId];
+      const city = ownEntry(content.cities, cityId);
       const verdict = validateBuild({
         issuer: command.issuer,
         companyId,
-        format: content.storeFormats[storeFormatId],
+        format: ownEntry(content.storeFormats, storeFormatId),
         city,
         marketId: city === undefined ? null : svc.economy.marketOfCity(cityId),
         cash: svc.accounting.cash(command.issuer),
@@ -143,13 +144,15 @@ function applyCommand(ctx: Ctx, command: Command, svc: Services): void {
     }
     case 'store.set_price': {
       const { storeId, productId, price } = command.payload;
-      const store = ctx.slice.stores[storeId];
+      const store = ownEntry(ctx.slice.stores, storeId);
       const verdict = validateSetPrice(
         {
           issuer: command.issuer,
           store,
           format: store === undefined ? undefined : content.storeFormats[store.formatId],
-          product: content.products[productId],
+          product: ownEntry(content.products, productId),
+          marketHasDemand:
+            store !== undefined && hasMarketDemand(content, store.marketId, productId),
         },
         price,
       );
@@ -165,12 +168,13 @@ function applyCommand(ctx: Ctx, command: Command, svc: Services): void {
     }
     case 'store.set_restock_policy': {
       const { storeId, productId, sourceFacilityId, targetStock } = command.payload;
-      const store = ctx.slice.stores[storeId];
+      const store = ownEntry(ctx.slice.stores, storeId);
       const verdict = validateSetRestockPolicy({
         issuer: command.issuer,
         store,
         format: store === undefined ? undefined : content.storeFormats[store.formatId],
-        product: content.products[productId],
+        product: ownEntry(content.products, productId),
+        marketHasDemand: store !== undefined && hasMarketDemand(content, store.marketId, productId),
         sourceFacilityId,
         facility: sourceFacilityId === null ? null : svc.manufacturing.facility(sourceFacilityId),
         targetStock,
@@ -280,6 +284,8 @@ function sell(ctx: Ctx, svc: Services): void {
     if (store?.status !== 'operating') continue;
     for (const productId of sortedKeys(store.shelves)) {
       if ((store.shelves[productId]?.lot.quantity ?? 0) <= 0) continue;
+      // Commands refuse such lines; an earlier save may still hold one.
+      if (!hasMarketDemand(ctx.scenario.content, store.marketId, productId)) continue;
       const byProduct = (groups[store.marketId] ??= {});
       (byProduct[productId] ??= []).push(storeId);
     }
@@ -302,15 +308,17 @@ function sell(ctx: Ctx, svc: Services): void {
         const line = store?.shelves[productId];
         const offer = offers[i];
         const sold = clearing.sold[i];
+        const unfilled = clearing.unfilled[i];
         if (
           store === undefined ||
           line === undefined ||
           offer === undefined ||
-          sold === undefined
+          sold === undefined ||
+          unfilled === undefined
         ) {
           throw new InvariantError('retail.clearing_misaligned', `${id}/${productId}`);
         }
-        line.unmetToday = unmetDemand(offer.quantity, sold, clearing.demandAfter);
+        line.unmetToday = unfilled;
         if (sold < 1) return;
         const sale = settleSale(line, sold, offer.price);
         svc.accounting.postOrThrow(

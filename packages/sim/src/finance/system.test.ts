@@ -1,8 +1,11 @@
 /** Integration with the real engine and accounting: loan life, insolvency path, determinism. */
 import { describe, expect, it } from 'vitest';
 import {
+  ACCOUNTING_SERVICE,
   ACCOUNTS,
   accountingSystem,
+  capex,
+  cashPurchase,
   checkLedgerInvariants,
   getBalance,
 } from '../accounting/index.js';
@@ -16,6 +19,7 @@ import {
   submit,
   type AnySystem,
   type ServiceRegistry,
+  type System,
   type World,
 } from '../engine/index.js';
 import {
@@ -29,9 +33,11 @@ import {
   type Event,
   type FinanceState,
   type LoanId,
+  type RetailState,
   type Scenario,
 } from '../schema/index.js';
 import { checkFinanceInvariants, checkLoanTransitions } from './invariants.js';
+import { payoffAmount } from './schedule.js';
 import { FINANCE_SERVICE, type FinanceApi } from './service.js';
 import { financeSystem } from './system.js';
 import { BANK, PLAYER, RIVAL, cashScriptSystem, type CashScript } from './test-helpers.js';
@@ -212,18 +218,85 @@ describe('a 24-month loan on the vertical slice', () => {
       70: [repay(LN1, 20_000_000)],
     });
     expect(ofType(events, 'loan.repaid').map((e) => e.payload)).toEqual([
-      { loanId: LN1, principal: 3_000_000, interest: 0 },
-      { loanId: LN1, principal: 7_272_727, interest: 0 },
+      // 11 days at 6% on 11,000,000, then 11 days on 7,291,061: accrued to the repayment day.
+      { loanId: LN1, principal: 2_979_833, interest: 20_167 },
+      { loanId: LN1, principal: 7_291_061, interest: 13_367 },
     ]);
     expect(ofType(events, 'command.rejected').map((e) => [e.tick, e.payload.code])).toEqual([
       [40, 'insufficient_cash'],
     ]);
-    // After the prepayment, 8M over 11 remaining months -> 727,273 at tick 59.
+    // After the prepayment, 8,020,167 over 11 remaining months -> 729,106 at tick 59.
     expect(ofType(events, 'loan.payment').map((e) => e.payload.principal)).toEqual([
-      1_000_000, 727_273,
+      1_000_000, 729_106,
     ]);
     expect(ofType(events, 'loan.closed').map((e) => e.tick)).toEqual([70]);
     expect(world.state.finance.loans[LN1]?.status).toBe('closed');
+  });
+});
+
+describe('M1 review rulings through the engine (finance.md 6a)', () => {
+  it('a loan repaid and redrawn on every month end pays a full year of interest', () => {
+    const { world } = build();
+    const commands: Script = { 29: [request(18_000_000, 60)] };
+    // 30 days at 6% on 18M are 90,000, so 18,090,000 closes the loan before the next one is drawn.
+    for (let i = 1; i <= 12; i++) {
+      const id = loanId(`ln_${String(i).padStart(6, '0')}`);
+      commands[29 + 30 * i] = [repay(id, 18_090_000), request(18_000_000, 60)];
+    }
+    const events = run(world, 30 + 12 * 30, commands);
+    expect(ofType(events, 'loan.closed')).toHaveLength(12);
+    expect(ofType(events, 'loan.repaid').map((e) => e.payload.interest)).toEqual(
+      Array<number>(12).fill(90_000),
+    );
+    expect(getBalance(world.state.accounting, PLAYER, ACCOUNTS.CASH)).toBe(
+      50_000_000 + 18_000_000 - 12 * 90_000,
+    );
+  });
+
+  it('FinanceApi.nextPayment is what the month end collects; null for unknown and closed loans', () => {
+    const { world, api } = build();
+    expect(api.nextPayment(LN1)).toBeNull();
+    run(world, 10, { 9: [request(24_000_000, 24)] });
+    const next = api.nextPayment(LN1);
+    expect(next).toMatchObject({ dueTick: 29, principal: 1_000_000, interestProjected: 80_000 });
+    const events = run(world, 30);
+    expect(ofType(events, 'loan.payment').map((e) => [e.tick, e.payload])).toEqual([
+      [29, { loanId: LN1, principal: 1_000_000, interest: 80_000, outstanding: 23_000_000 }],
+    ]);
+    run(world, 31, { 30: [repay(LN1, 30_000_000)] });
+    expect(api.nextPayment(LN1)).toBeNull();
+  });
+
+  it('an insolvent company whose overdraft puts it over the leverage cap gets no loan', () => {
+    // Day 0: 46M lost and 13M put into plant, so equity is 4M and cash is -9M.
+    const spend = {
+      ...cashScriptSystem(() => 0),
+      phases: {
+        market(ctx) {
+          if (ctx.tick !== 0) return;
+          const api = ctx.services.get(ACCOUNTING_SERVICE);
+          api.postOrThrow(PLAYER, cashPurchase(ACCOUNTS.OPEX_OTHER, money(46_000_000), 'retail'));
+          api.postOrThrow(PLAYER, capex(money(13_000_000), 'retail'));
+        },
+      },
+    } satisfies System<RetailState>;
+    const sink: { services: ServiceRegistry | null } = { services: null };
+    const world = createWorld({
+      seed: 7,
+      scenario: VERTICAL_SLICE_SCENARIO,
+      systems: [accountingSystem, financeSystem, probeSystem(sink), spend],
+    });
+    const api = sink.services?.get(FINANCE_SERVICE);
+    run(world, 1);
+    expect(world.state.finance.credit[PLAYER]?.insolventSince).toBe(0);
+    expect(api?.availableCredit(PLAYER)).toBe(0);
+    const quote = api?.quoteLoan(PLAYER, money(3_000_000), 60);
+    expect(quote?.ok === false && quote.error.code).toBe('leverage_exceeded');
+    const events = run(world, 2, { 1: [request(3_000_000, 60)] });
+    expect(ofType(events, 'command.rejected').map((e) => e.payload.code)).toEqual([
+      'leverage_exceeded',
+    ]);
+    expect(world.state.finance.loans).toEqual({});
   });
 });
 
@@ -252,7 +325,7 @@ describe('insolvency path', () => {
         loan !== undefined &&
         loan.status !== 'closed'
       ) {
-        const owed = loan.outstanding + loan.accruedInterest;
+        const owed = payoffAmount(loan, BANK, t);
         const cash = getBalance(world.state.accounting, PLAYER, ACCOUNTS.CASH);
         if (cash >= owed) {
           commands[t] = [repay(LN1, owed)];

@@ -10,6 +10,7 @@ import {
   type JournalLine,
   type Money,
 } from '../schema/index.js';
+import { canonicalJson, hashValue } from '../engine/index.js';
 import { ACCOUNTS, STANDARD_CHART } from './chart.js';
 import { cr, dr } from './builders.js';
 import {
@@ -259,6 +260,37 @@ describe('postEntry success', () => {
     );
     expect('ref' in r).toBe(false);
     expect(getBalance(state, A, ACCOUNTS.CASH)).toBe(7);
+  });
+
+  it('stores entries with ascending keys at every level, which leaves the hash unchanged', () => {
+    const state = createAccountingState();
+    openEntity(state, A);
+    const env = makeEnv(42);
+    const lines = [line('a1000', 10, 0), line('a3000', 0, 10)];
+    const plain = postEntryOrThrow(state, A, entryOf(lines), env);
+    const ref = { kind: 'loan', id: 'ln_000001' };
+    const withRef = postEntryOrThrow(state, A, { ...entryOf(lines), ref }, env);
+    const assertAscending = (value: unknown): void => {
+      if (value === null || typeof value !== 'object') return;
+      const keys = Object.keys(value);
+      if (!Array.isArray(value)) expect(keys).toEqual([...keys].sort());
+      Object.values(value).forEach(assertAscending);
+    };
+    assertAscending(plain);
+    assertAscending(withRef);
+
+    // The same entries in declaration order, as they were stored before: same canonical form.
+    const declared = state.journal.map((e) => ({
+      id: e.id,
+      entityId: e.entityId,
+      tick: e.tick,
+      memo: e.memo,
+      source: e.source,
+      lines: e.lines.map((l) => ({ account: l.account, debit: l.debit, credit: l.credit })),
+      ...(e.ref === undefined ? {} : { ref: { kind: e.ref.kind, id: e.ref.id } }),
+    }));
+    expect(canonicalJson(state.journal)).toBe(canonicalJson(declared));
+    expect(hashValue(state.journal)).toBe(hashValue(declared));
   });
 
   it('getBalance throws for an unknown entity or account', () => {

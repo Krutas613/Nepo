@@ -19,7 +19,7 @@ import {
   type Result,
   type Store,
 } from '../schema/index.js';
-import type { ReadonlyStoreFormat } from './store.js';
+import { maxShelfPrice, type ReadonlyStoreFormat } from './store.js';
 
 export type RetailRejectionCode =
   | 'not_owner'
@@ -30,6 +30,7 @@ export type RetailRejectionCode =
   | 'unknown_store'
   | 'unknown_product'
   | 'category_not_allowed'
+  | 'no_market_demand'
   | 'invalid_price'
   | 'unknown_facility'
   | 'facility_not_owner'
@@ -92,6 +93,8 @@ export interface StoreProductFacts {
   store: DeepReadonly<Store> | undefined;
   format: ReadonlyStoreFormat | undefined;
   product: DeepReadonly<Product> | undefined;
+  /** `hasMarketDemand(content, store.marketId, productId)`. */
+  marketHasDemand: boolean;
 }
 
 function checkStoreProduct(facts: StoreProductFacts): Result<ReadonlyStoreFormat, Rejection> {
@@ -108,10 +111,16 @@ function checkStoreProduct(facts: StoreProductFacts): Result<ReadonlyStoreFormat
       `${facts.format.id} does not sell ${facts.product.category} goods`,
     );
   }
+  if (!facts.marketHasDemand) {
+    return reject(
+      'no_market_demand',
+      `no demand for ${facts.product.id} in ${facts.store.marketId}`,
+    );
+  }
   return ok(facts.format);
 }
 
-/** Rejections in order: `unknown_store`, `not_owner`, `unknown_product`, `category_not_allowed`, `invalid_price`. */
+/** Rejections in order: `unknown_store`, `not_owner`, `unknown_product`, `category_not_allowed`, `no_market_demand`, `invalid_price`. */
 export function validateSetPrice(
   facts: StoreProductFacts,
   price: Money | null,
@@ -120,6 +129,10 @@ export function validateSetPrice(
   if (!base.ok) return base;
   if (price !== null && !(price >= 1)) {
     return reject('invalid_price', `price must be null or >= 1, got ${price}`);
+  }
+  const max = maxShelfPrice(base.value);
+  if (price !== null && price > max) {
+    return reject('invalid_price', `price must be at most ${max}, got ${price}`);
   }
   return ok(null);
 }
@@ -133,7 +146,7 @@ export interface RestockFacts extends StoreProductFacts {
 
 /**
  * Rejections in order: `unknown_store`, `not_owner`, `unknown_product`, `category_not_allowed`,
- * `unknown_facility`, `facility_not_owner`, `not_same_city`, `target_exceeds_capacity`.
+ * `no_market_demand`, `unknown_facility`, `facility_not_owner`, `not_same_city`, `target_exceeds_capacity`.
  */
 export function validateSetRestockPolicy(facts: RestockFacts): Result<null, Rejection> {
   const base = checkStoreProduct(facts);

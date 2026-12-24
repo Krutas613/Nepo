@@ -17,6 +17,7 @@ import {
   type AccountingState,
   type CompanyId,
   type ContentPack,
+  type EconomyState,
   type Money,
   type ProductId,
   type RetailState,
@@ -31,6 +32,7 @@ export type RetailInvariantCode =
   | 'shelf.restock_target_exceeds_capacity'
   | 'shelf.shrunk_exceeds_issued'
   | 'shelf.sold_exceeds_received'
+  | 'shelf.sold_tally_mismatch'
   | 'store.depreciation_out_of_range'
   | 'store.unknown_format'
   | 'store.owner_has_no_ledger'
@@ -47,6 +49,8 @@ export interface RetailInvariantViolation {
 export interface RetailInvariantState {
   readonly retail: DeepReadonly<RetailState>;
   readonly accounting: DeepReadonly<AccountingState>;
+  /** Enables the day-tally check against the market's sales (`world.state` has it). */
+  readonly economy?: DeepReadonly<EconomyState>;
 }
 
 export function checkRetailInvariants(
@@ -132,6 +136,28 @@ export function checkRetailInvariants(
       });
     }
     valueByOwner.set(store.ownerId, money((valueByOwner.get(store.ownerId) ?? 0) + value));
+  }
+
+  // Per market and product: Σ stores' soldToday === the market's soldToday (retail is the only
+  // seller, and both tallies restart each day).
+  for (const marketId of sortedKeys(state.economy?.markets ?? {})) {
+    const products = state.economy?.markets[marketId]?.products ?? {};
+    for (const productId of sortedKeys(products)) {
+      let sold = 0;
+      for (const storeId of sortedKeys(state.retail.stores)) {
+        const store = state.retail.stores[storeId];
+        if (store?.marketId !== marketId) continue;
+        sold += store.shelves[productId]?.soldToday ?? 0;
+      }
+      const market = products[productId]?.soldToday ?? 0;
+      if (sold !== market) {
+        out.push({
+          code: 'shelf.sold_tally_mismatch',
+          productId,
+          message: `${marketId}/${productId}: Σ store soldToday ${sold} !== market ${market}`,
+        });
+      }
+    }
   }
 
   // Per entity: Σ shelf lot values === balance(1230), for every ledger (including store-less ones).

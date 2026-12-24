@@ -15,7 +15,7 @@ import {
   type Money,
   type CompanyId,
 } from '../schema/index.js';
-import { newFacility, type ManufacturingContent } from './facility.js';
+import { newFacility, ownEntry, type ManufacturingContent } from './facility.js';
 import { lotFor } from './lots.js';
 
 export interface CommandEnv {
@@ -52,12 +52,12 @@ function build(
     env.reject(command, 'not_owner', `${command.issuer} cannot build for ${companyId}`);
     return;
   }
-  const type = env.content.facilityTypes[facilityTypeId];
+  const type = ownEntry(env.content.facilityTypes, facilityTypeId);
   if (type === undefined) {
     env.reject(command, 'unknown_facility_type', `unknown facility type ${facilityTypeId}`);
     return;
   }
-  if (env.content.cities[cityId] === undefined) {
+  if (ownEntry(env.content.cities, cityId) === undefined) {
     env.reject(command, 'unknown_city', `unknown city ${cityId}`);
     return;
   }
@@ -105,7 +105,7 @@ function setRecipe(
     return;
   }
   if (recipeId !== null) {
-    const recipe = env.content.recipes[recipeId];
+    const recipe = ownEntry(env.content.recipes, recipeId);
     if (recipe === undefined) {
       env.reject(command, 'unknown_recipe', `unknown recipe ${recipeId}`);
       return;

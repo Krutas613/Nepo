@@ -259,22 +259,22 @@ export function validateEntry(
   return ok(deltas);
 }
 
+/**
+ * The stored form of a posting. Keys are written in ascending order at every level: the canonical
+ * hash walks keys sorted and only skips its sort when they already are, and the journal is most of
+ * the state. Key order never affects a hash value, only its cost.
+ */
 function copyEntry(
   entityId: CompanyId,
   id: JournalEntryId,
   tick: number,
   input: JournalEntryInput,
 ): JournalEntry {
-  const entry: JournalEntry = {
-    id,
-    entityId,
-    tick,
-    memo: input.memo,
-    source: input.source,
-    lines: input.lines.map((l) => ({ account: l.account, debit: l.debit, credit: l.credit })),
-  };
-  if (input.ref !== undefined) entry.ref = { kind: input.ref.kind, id: input.ref.id };
-  return entry;
+  const lines = input.lines.map((l) => ({ account: l.account, credit: l.credit, debit: l.debit }));
+  const { memo, ref, source } = input;
+  return ref === undefined
+    ? { entityId, id, lines, memo, source, tick }
+    : { entityId, id, lines, memo, ref: { id: ref.id, kind: ref.kind }, source, tick };
 }
 
 /**

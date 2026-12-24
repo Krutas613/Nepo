@@ -4,9 +4,12 @@
  * fails, route it to the owner named in `owner`.
  */
 import { ACCOUNTS, balanceSheet, checkLedgerInvariants } from '@nepo/sim/accounting';
-import { checkEconomyInvariants } from '@nepo/sim/economy';
+import { checkEconomyInvariants, expectedCaptureFor } from '@nepo/sim/economy';
 import {
   calendarFromTick,
+  DAYS_PER_MONTH,
+  DAYS_PER_QUARTER,
+  DAYS_PER_YEAR,
   findNonFinite,
   hashState,
   restore,
@@ -25,6 +28,7 @@ import type {
   StoreId,
 } from '@nepo/sim/schema';
 import { goodsKey, type GoodsTracker, type Tally } from './goods.js';
+import type { LedgerTally } from './ledger-tally.js';
 import type { AnySystem } from '@nepo/sim/engine';
 
 export interface Violation {
@@ -41,6 +45,8 @@ export interface InvariantContext {
   nonFinite?: readonly string[];
   /** Event tally since tick 0; enables the event-side half of `4-goods-conservation`. */
   goods?: GoodsTracker;
+  /** Journal tally since tick 0; enables the tick-by-tick half of `1-ledger`. */
+  ledger?: LedgerTally;
 }
 
 export interface Invariant {
@@ -70,13 +76,17 @@ function violation(
 /** Check 1: Σ balance === 0 per entity, every entry balanced (accounting's checker). */
 export const ledgerInvariant: Invariant = {
   id: '1-ledger',
-  title: 'Ledger: per-entity Σ balance === 0; every journal entry balanced',
-  owner: 'packages/sim/src/accounting',
+  title: 'Ledger: entries balanced, Σ balance === 0, balances and reports equal the journal',
+  owner: 'packages/sim/src/accounting (a balance written outside it: the writing system)',
   applicable: () => true,
   check(world, ctx) {
-    return checkLedgerInvariants(world.state.accounting).map((v) =>
+    const out = checkLedgerInvariants(world.state.accounting).map((v) =>
       violation(this.id, ctx, world, `${v.code}: ${v.message}`, v.entityId),
     );
+    for (const v of ctx.ledger?.violations ?? []) {
+      out.push(violation(this.id, ctx, world, `tally: ${v.detail}`, v.entity));
+    }
+    return out;
   },
 };
 
@@ -101,7 +111,7 @@ function sumByLead(
 /** Check 2: A = L + E (two independent formulations) and netChange === closing - opening. */
 export const balanceSheetInvariant: Invariant = {
   id: '2-balance-sheet',
-  title: 'Balance sheet: A = L + E now; every report: netChange === closingCash - openingCash',
+  title: 'A = L + E now and in every report; cash flow adds up; the latest closes exist',
   owner: 'packages/sim/src/accounting',
   applicable: () => true,
   check(world, ctx) {
@@ -133,6 +143,29 @@ export const balanceSheetInvariant: Invariant = {
             entityId,
           ),
         );
+      }
+      // The close of the last elapsed month, quarter and year must be there. (A report missing from
+      // the middle, or wrong figures, are the ledger checker's job.)
+      for (const [kind, days] of [
+        ['month', DAYS_PER_MONTH],
+        ['quarter', DAYS_PER_QUARTER],
+        ['year', DAYS_PER_YEAR],
+      ] as const) {
+        if (world.state.tick < days) continue;
+        const due = Math.floor(world.state.tick / days) * days - 1;
+        let newest: number | undefined;
+        for (const r of ledger.reports) if (r.kind === kind) newest = r.tick;
+        if (newest !== due) {
+          out.push(
+            violation(
+              this.id,
+              ctx,
+              world,
+              `newest ${kind} report is at tick ${String(newest)}, expected ${due}`,
+              entityId,
+            ),
+          );
+        }
       }
       ledger.reports.forEach((r, i) => {
         const cf = r.cashFlow;
@@ -303,10 +336,82 @@ export const negativeQuantityInvariant: Invariant = {
 };
 
 /**
+ * Consumption and output against the recipes: every batch that started is in WIP or completed; each
+ * input lot issued exactly the recipe quantity per such batch; each output lot received exactly the
+ * recipe quantity per completed batch.
+ */
+function recipeYield(
+  world: World,
+  goods: GoodsTracker,
+  bad: (entity: string, detail: string) => void,
+): void {
+  const { recipes } = world.scenario.content;
+  const inProgress: Tally = new Map();
+  for (const [id, f] of sorted(world.state.manufacturing.facilities)) {
+    for (const batch of f.wip) {
+      const key = goodsKey(id, batch.recipeId);
+      inProgress.set(key, (inProgress.get(key) ?? 0) + batch.batches);
+    }
+  }
+  const issued: Tally = new Map();
+  const received: Tally = new Map();
+  const keys = new Set([...goods.started.keys(), ...goods.completed.keys(), ...inProgress.keys()]);
+  for (const key of [...keys].sort()) {
+    const [facility = '', recipeId = ''] = key.split('|');
+    const done = goods.completed.get(key) ?? 0;
+    const open = inProgress.get(key) ?? 0;
+    const started = goods.started.get(key) ?? 0;
+    if (started !== done + open) {
+      bad(
+        facility,
+        `${recipeId}: ${started} batches started !== ${done} completed + ${open} in WIP`,
+      );
+    }
+    const recipe = recipes[recipeId as keyof typeof recipes];
+    if (recipe === undefined) {
+      bad(facility, `batches of unknown recipe ${recipeId}`);
+      continue;
+    }
+    for (const line of recipe.inputs) {
+      const k = goodsKey(facility, line.product);
+      issued.set(k, (issued.get(k) ?? 0) + line.quantity * (done + open));
+    }
+    for (const line of recipe.outputs) {
+      const k = goodsKey(facility, line.product);
+      received.set(k, (received.get(k) ?? 0) + line.quantity * done);
+    }
+  }
+  for (const [id, f] of sorted(world.state.manufacturing.facilities)) {
+    for (const [p, lot] of sorted(f.inputs)) {
+      const expected = issued.get(goodsKey(id, p)) ?? 0;
+      issued.delete(goodsKey(id, p));
+      if (lot.issued !== expected) {
+        bad(id, `inputs[${p}]: issued ${lot.issued} !== ${expected} the batches' recipes consume`);
+      }
+    }
+    for (const [p, lot] of sorted(f.outputs)) {
+      const expected = received.get(goodsKey(id, p)) ?? 0;
+      received.delete(goodsKey(id, p));
+      if (lot.received !== expected) {
+        bad(
+          id,
+          `outputs[${p}]: received ${lot.received} !== ${expected} the batches' recipes yield`,
+        );
+      }
+    }
+  }
+  for (const [key, n] of [...issued, ...received]) {
+    if (n !== 0) bad(key, `recipes call for ${n} units but no lot records them`);
+  }
+}
+
+/**
  * Check 4: goods conservation. State side: `received - issued === quantity` per lot, and per
  * (owner, product) units withdrawn from factories === units received on shelves (M1 has no transit).
  * Event side (needs `ctx.goods`): the lot counters equal the movements reported since tick 0, i.e.
- * produced - withdrawn === factory on-hand; received - sold - shrinkage === shelf on-hand.
+ * produced - withdrawn === factory on-hand; received - sold - shrinkage === shelf on-hand. Also from
+ * `ctx.goods`: consumption and output follow the recipes, and each shelf's day tallies are exactly
+ * that tick's sales.
  */
 export const goodsConservationInvariant: Invariant = {
   id: '4-goods-conservation',
@@ -389,6 +494,21 @@ export const goodsConservationInvariant: Invariant = {
       const b = goods.bought.get(key) ?? 0;
       if (a !== b) bad(key, `raw inputs received ${a} !== purchased ${b}`);
     }
+
+    recipeYield(world, goods, bad);
+
+    for (const r of shelves) {
+      const line = world.state.retail.stores[r.holder as StoreId]?.shelves[r.product as ProductId];
+      const key = goodsKey(r.holder, r.product);
+      const units = goods.soldLastTick.get(key) ?? 0;
+      const revenue = goods.revenueLastTick.get(key) ?? 0;
+      if (line !== undefined && (line.soldToday !== units || line.revenueToday !== revenue)) {
+        bad(
+          r.holder,
+          `${r.where}: day tally ${line.soldToday}/${line.revenueToday} !== this tick's sales ${units}/${revenue}`,
+        );
+      }
+    }
     return out;
   },
 };
@@ -421,6 +541,52 @@ export const ppeInvariant: Invariant = {
         out.push(
           violation(this.id, ctx, world, `Σ accumulated ${accumulated} !== -a1590 ${glAccum}`, id),
         );
+      }
+    }
+    return out;
+  },
+};
+
+/**
+ * Check 10: no store sells more in a day than its own price can attract,
+ * `floor(demandToday x g(price / reference))`: the per-seller bound the market total cannot see.
+ */
+export const sellerCaptureInvariant: Invariant = {
+  id: '10-seller-capture',
+  title: 'No store sells more than its own demand curve allows at its price',
+  owner: 'packages/sim/src/economy (clearing) | packages/sim/src/retail',
+  applicable: () => true,
+  check(world, ctx) {
+    const out: Violation[] = [];
+    const { economy, retail } = world.state;
+    for (const [id, store] of sorted(retail.stores)) {
+      for (const [p, line] of sorted(store.shelves)) {
+        if (line.soldToday <= 0) continue;
+        const product = p as ProductId;
+        const reference = economy.markets[store.marketId]?.products[product]?.referencePrice;
+        if (reference === undefined) {
+          out.push(violation(this.id, ctx, world, `sold ${p} without a market for it`, id));
+          continue;
+        }
+        const price = line.price ?? reference;
+        const bound = expectedCaptureFor(
+          economy,
+          world.scenario.content,
+          store.marketId,
+          product,
+          price,
+        );
+        if (line.soldToday > bound) {
+          out.push(
+            violation(
+              this.id,
+              ctx,
+              world,
+              `sold ${line.soldToday} ${p} at ${price}, but that price attracts at most ${bound}`,
+              id,
+            ),
+          );
+        }
       }
     }
     return out;
@@ -511,6 +677,7 @@ export const INVARIANTS: readonly Invariant[] = [
   economicSanityInvariant,
   yearEndCloseInvariant,
   ppeInvariant,
+  sellerCaptureInvariant,
   economyDomainInvariant,
   manufacturingDomainInvariant,
   retailDomainInvariant,

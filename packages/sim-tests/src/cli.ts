@@ -2,31 +2,11 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { resolve } from 'node:path';
+import { parseHashEvery, parseSeeds, parseYears } from './cli-args.js';
 import type { SeriesStats } from './metrics.js';
 import { runSweep, type SweepResult } from './runner.js';
 import { DEFAULT_SCENARIO_FILE, scenarioByName } from './scenarios.js';
-
-export const HASHES_PATH = new URL('./regression/hashes.json', import.meta.url);
-
-export function parseSeeds(spec: string): number[] {
-  if (spec.includes(',')) {
-    return spec.split(',').map((s) => {
-      const n = Number(s.trim());
-      if (!Number.isSafeInteger(n) || n < 0) throw new Error(`bad seed: ${s}`);
-      return n;
-    });
-  }
-  const n = Number(spec);
-  if (!Number.isSafeInteger(n) || n < 1) throw new Error(`--seeds must be a count >= 1 or a list`);
-  return Array.from({ length: n }, (_, i) => i + 1);
-}
-
-export interface RegressionFile {
-  description: string;
-  years: number;
-  /** scenario name -> seed -> final state hash. */
-  scenarios: Record<string, Record<string, string>>;
-}
+import { HASHES_PATH, checkPinned, recordHashes, type RegressionFile } from './snapshots.js';
 
 function table(rows: string[][]): string {
   const widths = (rows[0] ?? []).map((_, i) => Math.max(...rows.map((r) => (r[i] ?? '').length)));
@@ -127,10 +107,10 @@ function main(): number {
         }
       : undefined,
   );
-  const years = Number(values.years);
-  const hashEvery = Number(values['hash-every']);
+  const years = parseYears(values.years);
+  const hashEvery = parseHashEvery(values['hash-every']);
   const seeds = parseSeeds(values.seeds);
-  const res = runSweep({
+  let res = runSweep({
     seeds,
     years,
     scenario: spec.scenario,
@@ -141,6 +121,11 @@ function main(): number {
     checkSliceOwnership: values['check-ownership'],
     repeat: !values['no-repeat'],
   });
+
+  const regressionFile = (): RegressionFile =>
+    JSON.parse(readFileSync(HASHES_PATH, 'utf8')) as RegressionFile;
+  // The pinned hashes are of the default content.
+  if (!values['update-snapshots'] && !values.data) res = checkPinned(regressionFile(), res);
 
   const source = values.data ? ` data=${spec.scenario.id}` : '';
   console.log(`scenario=${res.scenario}${source} years=${years} hashEvery=${hashEvery}`);
@@ -174,22 +159,16 @@ function main(): number {
   }
 
   if (values['update-snapshots']) {
-    let snapshots: RegressionFile;
-    try {
-      snapshots = JSON.parse(readFileSync(HASHES_PATH, 'utf8')) as RegressionFile;
-    } catch {
-      snapshots = { description: '', years: 5, scenarios: {} };
-    }
-    if (values.data || res.scenario === 'empty' || years !== 5) {
-      console.log('--update-snapshots requires smoke|vertical|human, no --data, --years 5');
-    } else if (!res.pass) {
-      console.log('refusing to update snapshots while violations exist');
+    if (values.data) {
+      console.log('--update-snapshots does not apply to --data');
     } else {
-      snapshots.scenarios[res.scenario] = Object.fromEntries(
-        res.results.map((r) => [String(r.seed), r.finalHash]),
-      );
-      writeFileSync(HASHES_PATH, JSON.stringify(snapshots, null, 2) + '\n');
-      console.log('updated src/regression/hashes.json');
+      try {
+        const file = recordHashes(regressionFile(), res);
+        writeFileSync(HASHES_PATH, JSON.stringify(file, null, 2) + '\n');
+        console.log('updated src/regression/hashes.json');
+      } catch (error) {
+        console.log(error instanceof Error ? error.message : String(error));
+      }
     }
   }
 

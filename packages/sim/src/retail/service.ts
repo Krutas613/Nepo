@@ -27,7 +27,7 @@ import {
   type StoreId,
 } from '../schema/index.js';
 import { receiveInto } from './lots.js';
-import { freeCapacity, type ReadonlyStoreFormat } from './store.js';
+import { freeCapacity, ownEntry, type ReadonlyStoreFormat } from './store.js';
 
 export type ReceiveErrorCode =
   'unknown_store' | 'no_shelf_line' | 'over_capacity' | 'not_operating';
@@ -77,12 +77,12 @@ export function receiveGoods(
   qty: Quantity,
   cost: Money,
 ): Result<Quantity, ReceiveError> {
-  const store = state.stores[storeId];
+  const store = ownEntry(state.stores, storeId);
   if (store === undefined) return err({ code: 'unknown_store', message: `no store ${storeId}` });
   if (store.status !== 'operating') {
     return err({ code: 'not_operating', message: `${storeId} is ${store.status}` });
   }
-  const line = store.shelves[productId];
+  const line = ownEntry(store.shelves, productId);
   if (line === undefined) {
     return err({ code: 'no_shelf_line', message: `${storeId} has no shelf line for ${productId}` });
   }
@@ -109,7 +109,7 @@ export function createRetailApi(handle: ServiceHandle<RetailState>): RetailApi {
 
   return {
     store(storeId) {
-      return view().stores[storeId] ?? null;
+      return ownEntry(view().stores, storeId) ?? null;
     },
     storesOf(ownerId, cityId) {
       const stores = view().stores;
@@ -119,11 +119,12 @@ export function createRetailApi(handle: ServiceHandle<RetailState>): RetailApi {
       });
     },
     shelfQuantity(storeId, productId) {
-      return view().stores[storeId]?.shelves[productId]?.lot.quantity ?? quantity(0);
+      const shelves = ownEntry(view().stores, storeId)?.shelves ?? {};
+      return ownEntry(shelves, productId)?.lot.quantity ?? quantity(0);
     },
     receive(storeId, productId, qty, cost) {
       // Cheap read-only rejection first, so it does not declare a mutation.
-      const store = view().stores[storeId];
+      const store = ownEntry(view().stores, storeId);
       if (store === undefined)
         return err({ code: 'unknown_store', message: `no store ${storeId}` });
       formatOf(store);

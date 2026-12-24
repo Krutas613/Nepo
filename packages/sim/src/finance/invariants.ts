@@ -8,7 +8,8 @@
  *   === −balance(`ACCOUNTS.INTEREST_PAYABLE`, a2100 Accrued Interest Payable).
  * - `loan.invalid` (3): `0 <= outstanding <= principal`, `accruedInterest >= 0`, `annualRate >= 0`
  *   and finite, `monthsRemaining <= termMonths`, counters non-negative, `consecutiveMissed <=
- *   missedPayments`, borrower has a ledger, record key === id; `closed` ⇒ nothing owed.
+ *   missedPayments`, borrower has a ledger, record key === id; `closed` ⇒ nothing owed; not closed ⇒
+ *   `lastAccrualTick <= tick` (needs `tick`, which a `WorldState` has).
  * - `credit.overdraft_flag` / `credit.insolvent_flag` (4): `cash < 0 ⇔ overdrawnSince !== null`;
  *   `cash < −overdraftLimit ⇒ insolventSince !== null` (the second needs `content` for the limit;
  *   skipped without a bank). `credit.missing`: a company with a ledger and negative cash but no
@@ -55,6 +56,8 @@ export interface FinanceInvariantViolation {
 export interface FinanceInvariantInput {
   finance: FinanceState;
   accounting: AccountingState;
+  /** `state.tick`: the next tick to run. */
+  tick?: number;
 }
 
 function balanceOf(
@@ -95,6 +98,9 @@ export function checkFinanceInvariants(
     if (!(loan.missedPayments >= 0 && loan.consecutiveMissed >= 0)) bad(`negative miss counters`);
     if (loan.consecutiveMissed > loan.missedPayments) bad(`consecutiveMissed > missedPayments`);
     if (loan.lastAccrualTick < loan.drawnTick) bad(`lastAccrualTick before drawnTick`);
+    if (state.tick !== undefined && loan.status !== 'closed' && loan.lastAccrualTick > state.tick) {
+      bad(`lastAccrualTick ${String(loan.lastAccrualTick)} after tick ${String(state.tick)}`);
+    }
     if (loan.status === 'closed' && (loan.outstanding !== 0 || loan.accruedInterest !== 0)) {
       bad(
         `closed with ${String(loan.outstanding)} principal / ${String(loan.accruedInterest)} interest`,

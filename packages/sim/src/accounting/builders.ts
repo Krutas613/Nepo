@@ -346,6 +346,9 @@ export function canSpend(spendClass: SpendClass, cash: Money, amount: Money): bo
   return spendClass === 'non_discretionary' || cash >= amount;
 }
 
+/** Memo of the year-end closing entry; `checkLedgerInvariants` recognises the entry by it. */
+export const CLOSING_MEMO = 'Year-end closing';
+
 /**
  * Year-end closing entry: moves every non-zero 4-7xxx balance into 3100 Retained Earnings
  * (each income account is posted to the opposite side of its balance; the net goes to 3100: a credit
@@ -365,5 +368,5 @@ export function closingEntry(ledger: EntityLedger, meta?: EntryMeta): JournalEnt
   if (lines.length === 0) return null;
   if (net > 0) lines.push(dr(ACCOUNTS.RETAINED_EARNINGS, net));
   else if (net < 0) lines.push(cr(ACCOUNTS.RETAINED_EARNINGS, negMoney(net)));
-  return makeJournalEntry(lines, 'accounting', 'Year-end closing', meta);
+  return makeJournalEntry(lines, 'accounting', CLOSING_MEMO, meta);
 }

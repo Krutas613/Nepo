@@ -27,6 +27,11 @@ describe('shipped data/', () => {
     expect(pack.finance.banks[bankId('coastal_savings')]?.overdraftLimit).toBe(5_000_000);
   });
 
+  it('sets bread elasticity to the architect-ruled 1.5 (M1 follow-up, was 0.6)', () => {
+    const pack = loadContentFromDir(DATA_DIR);
+    expect(pack.products[productId('bread')]?.elasticity).toBe(1.5);
+  });
+
   it('has one raw material with exactly one commodity source and one market per city', () => {
     const pack = loadContentFromDir(DATA_DIR);
     const raws = Object.values(pack.products).filter((p) => p.category === 'raw');

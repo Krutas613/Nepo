@@ -266,6 +266,7 @@ describe('clearConsumerMarketIn', () => {
     ]);
     expect(r).toEqual({
       sold: [BREAD_DEMAND],
+      unfilled: [0],
       referencePrice: BREAD_BASE_PRICE,
       demandBefore: BREAD_DEMAND,
       demandAfter: 0,
@@ -320,6 +321,44 @@ describe('clearConsumerMarketIn', () => {
       ]);
       expect(preview).toBe(actual.sold[0]);
     }
+  });
+
+  it('expectedCaptureFor previews against demandToday, so it does not shrink after the day clears', () => {
+    const state = createEconomyState(M1_CONTENT_PACK, env());
+    const price = money(BREAD_BASE_PRICE);
+    const before = expectedCaptureFor(state, M1_CONTENT_PACK, MARKET, BREAD, price);
+    expect(before).toBe(BREAD_DEMAND);
+    clearConsumerMarketIn(state, M1_CONTENT_PACK, MARKET, BREAD, [offer(price, 100_000)]);
+    expect(productMarketOf(state, MARKET, BREAD).demandRemaining).toBe(0);
+    expect(expectedCaptureFor(state, M1_CONTENT_PACK, MARKET, BREAD, price)).toBe(before);
+  });
+
+  it('a sold-out decoy store does not let a store above the zero-demand price sell (ops-1)', () => {
+    const state = createEconomyState(M1_CONTENT_PACK, env());
+    const dead = money(Math.ceil(BREAD_BASE_PRICE * (1 + 1 / BREAD_ELASTICITY)));
+    const r = clearConsumerMarketIn(state, M1_CONTENT_PACK, MARKET, BREAD, [
+      offer(money(1), 1),
+      offer(dead, 100_000),
+      offer(money(Number.MAX_SAFE_INTEGER), 100_000),
+    ]);
+    expect(r.sold).toEqual([1, 0, 0]);
+    expect(r.unfilled).toEqual([Math.floor(BREAD_DEMAND * PRICING.maxCapture) - 1, 0, 0]);
+    expect(productMarketOf(state, MARKET, BREAD).soldToday).toBe(1);
+  });
+
+  it('with a sold-out cheap store, a dearer store sells at most its own curve and reports unfilled demand at its own price', () => {
+    const state = createEconomyState(M1_CONTENT_PACK, env());
+    const dear = money(Math.round(BREAD_BASE_PRICE * 1.2));
+    const own = expectedCaptureFor(state, M1_CONTENT_PACK, MARKET, BREAD, dear);
+    expect(own).toBeGreaterThan(0);
+    expect(own).toBeLessThan(BREAD_DEMAND);
+    const r = clearConsumerMarketIn(state, M1_CONTENT_PACK, MARKET, BREAD, [
+      offer(money(1), 1),
+      offer(dear, 100_000),
+    ]);
+    expect(r.sold).toEqual([1, own]);
+    expect(r.unfilled[1]).toBe(0);
+    expect(r.unfilled[0]).toBeGreaterThan(0);
   });
 
   it('throws InvariantError codes for unknown ids and mismatched offers', () => {

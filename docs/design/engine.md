@@ -118,21 +118,36 @@ so qa can fingerprint arbitrary strings (and the KAT can pin `hashString('nepo')
 
 `snapshot(world)`: refuse a poisoned world (`SnapshotError('poisoned')`);
 `state = JSON.parse(canonicalJson(world.state))`; return
-`{ format: 'nepo/snapshot', schemaVersion: SCHEMA_VERSION, engineVersion: ENGINE_VERSION, hash: hashState(state), scenario: world.scenario, state }`.
-The hash covers `state` only; `scenario` is immutable configuration, validated rather than hashed.
+`{ format: 'nepo/snapshot', schemaVersion: SCHEMA_VERSION, engineVersion: ENGINE_VERSION, hash: hashState(state), scenario, scenarioHash: hashValue(scenario), systems, state }`
+with `scenario` a copy of `world.scenario` and `systems` the ids of `world.systems` (in `SYSTEM_ORDER`,
+`core` included). `hash` covers `state` only, so regression hashes do not depend on the scenario.
 
-`restore(input: unknown, systems, options?)`: `SnapshotEnvelopeSchema.safeParse` (throw
-`SnapshotError('invalid')` on failure); `if schemaVersion > SCHEMA_VERSION` -> `SnapshotError('too_new')`;
-run migrations from `schemaVersion` to `SCHEMA_VERSION` (each step is `(state: unknown) => unknown`;
-missing step -> `SnapshotError('no_migration')`; `options.migrations` overrides the table in tests);
-deep-validate with `SnapshotSchema` (`invalid`); re-canonicalise the state so the live object is
-independent of the input; if no migration ran and `hashState(state) !== hash` ->
-`SnapshotError('hash_mismatch')`; `scenario = snapshot.scenario` (already validated by
-`ScenarioSchema` inside `SnapshotSchema`; `scenario.epochYear !== state.epochYear` ->
-`SnapshotError('scenario_mismatch')`); build `World` with the given systems **without calling `init`**
-(slices come from the snapshot; a registered system with no slice key -> `InvariantError('restore.missing_slice')`),
-create services, `lastEvents = []`. There is no caller-supplied scenario: the snapshot is the only
-source, so `restore` is total over valid snapshots.
+`restore(input: unknown, systems, options?)` follows ARCHITECTURE.md section 11 (save integrity), in
+this order:
+
+1. `SnapshotEnvelopeSchema.safeParse` (`SnapshotError('invalid')`); `schemaVersion > SCHEMA_VERSION`
+   -> `too_new`.
+2. `hashValue` of the raw `state`, before any migration and for every version: a difference from
+   `hash` -> `hash_mismatch`; a state that cannot be canonicalised -> `invalid`.
+3. `scenarioHash`, when present, against the raw `scenario` of the input (the parsed one has validator
+   defaults filled in) -> `scenario_hash_mismatch`.
+4. `systems`, when present, against `core` plus the given systems, as sets (`SYSTEM_ORDER` may change
+   between builds) -> `systems_mismatch` with `details.missing` and `details.unexpected`.
+5. Migrations from `schemaVersion` to `SCHEMA_VERSION` (each step is `(state: unknown) => unknown`;
+   missing step -> `no_migration`; `options.migrations` overrides the table in tests). The hash does
+   not cover `schemaVersion`, so the v1 step refuses a state that has v2 account codes (`invalid`)
+   rather than empty its domain slices. Then deep validation with `SnapshotSchema` (`invalid`),
+   re-canonicalised copies of state and scenario, and `scenario.epochYear !== state.epochYear` ->
+   `scenario_mismatch`.
+6. `checkContentReferences(state, scenario.content)` not empty -> `content_reference` with
+   `details.paths`.
+7. Build `World` with the given systems **without calling `init`** (slices come from the snapshot),
+   create services, `lastEvents = []`. `InvariantError('restore.missing_slice')` remains only for a
+   snapshot without `systems` whose state lacks a registered untyped slice.
+
+`createWorld` and `restore` deep-freeze `world.scenario`, a copy private to the world: a system that
+writes to content throws a `TypeError` and poisons the world. There is no caller-supplied scenario on
+restore: the snapshot is the only source, so `restore` is total over valid snapshots.
 
 ## 6. Test matrix (engine)
 
@@ -152,3 +167,5 @@ source, so `restore` is total over valid snapshots.
 | ownership            | test system writing a foreign slice under `checkSliceOwnership` throws                          |
 | ownership (service)  | a write through the owner's service passes; a direct foreign write in the same phase throws     |
 | self-contained save  | `restore(JSON.parse(JSON.stringify(snapshot(w))), systems)` with no options restores `scenario` |
+| save integrity       | each `SnapshotError` code of section 5, in order; saves without the new fields still load       |
+| frozen scenario      | a content write throws; the caller's scenario and snapshot stay unfrozen                        |

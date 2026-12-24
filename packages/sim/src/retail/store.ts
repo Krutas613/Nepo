@@ -15,6 +15,7 @@ import {
   subMoney,
   type CityId,
   type CompanyId,
+  type ContentPack,
   type Money,
   type MarketId,
   type ProductId,
@@ -27,6 +28,28 @@ import {
 import { emptyLot, issueFrom } from './lots.js';
 
 export type ReadonlyStoreFormat = DeepReadonly<StoreFormat>;
+
+/**
+ * `record[key]` for an id that comes from a command or a caller: only own properties count, so ids
+ * such as `constructor` do not find what every object inherits.
+ */
+export function ownEntry<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+/** Whether content gives the market a demand line for the product (without one it cannot clear). */
+export function hasMarketDemand(
+  content: DeepReadonly<Pick<ContentPack, 'markets'>>,
+  marketId: MarketId,
+  productId: ProductId,
+): boolean {
+  return ownEntry(content.markets, marketId)?.demand.some((d) => d.product === productId) === true;
+}
+
+/** Highest shelf price: a full shelf sold at it still fits in `Money`. */
+export function maxShelfPrice(format: ReadonlyStoreFormat): Money {
+  return money(Math.floor(Number.MAX_SAFE_INTEGER / format.shelfCapacity));
+}
 
 /** A shelf line with an empty lot, reference-following price and no restocking. */
 export function newShelfLine(): ShelfLine {
@@ -152,14 +175,6 @@ export function settleSale(line: ShelfLine, sold: Quantity, price: Money): SaleS
   line.soldToday = quantity(line.soldToday + sold);
   line.revenueToday = addMoney(line.revenueToday, revenue);
   return { quantity: sold, revenue, cogs };
-}
-
-/**
- * Stockout signal (retail.md 5.4): the store sold everything it offered and demand was left over;
- * `demandAfter` is the group's remaining demand after the clearing.
- */
-export function unmetDemand(offered: number, sold: number, demandAfter: number): Quantity {
-  return quantity(offered === sold ? Math.max(0, demandAfter) : 0);
 }
 
 /** Units lost to shrinkage today: `floor(stock x perMille / 1000)`. */

@@ -8,7 +8,7 @@
  * rate through `policyRateOf(handle.services, ...)` on every call, so they work from world creation
  * on, including right after a `restore`.
  */
-import { balanceSheet, getLedger, hasEntity } from '../accounting/index.js';
+import { ACCOUNTS, balanceSheet, getBalance, getLedger, hasEntity } from '../accounting/index.js';
 import { ECONOMY_SERVICE } from '../economy/index.js';
 import {
   createServiceKey,
@@ -26,9 +26,11 @@ import {
   type CreditState,
   type FinanceState,
   type Loan,
+  type LoanId,
   type Money,
   type Result,
 } from '../schema/index.js';
+import { previewNextPayment, type PaymentPreview } from './schedule.js';
 import {
   assessLoan,
   availableCreditFor,
@@ -49,7 +51,9 @@ export interface FinanceApi {
     principal: Money,
     termMonths: number,
   ): Result<LoanQuote, UnderwritingRejection>;
-  /** Σ outstanding + Σ accrued interest over `active`/`defaulted` loans. */
+  /** `previewNextPayment` for a loan at the current tick; `null` for an unknown or closed loan. */
+  nextPayment(loanId: LoanId): PaymentPreview | null;
+  /** Σ outstanding + Σ accrued interest over `active`/`defaulted` loans (term loans, not overdraft). */
   totalDebt(companyId: CompanyId): Money;
 }
 
@@ -94,6 +98,8 @@ export function createFinanceApi(handle: ServiceHandle<FinanceState>): FinanceAp
   const view = (): DeepReadonly<FinanceState> => handle.state().finance;
   const sheetOf = (companyId: CompanyId) =>
     balanceSheet(getLedger(handle.state().accounting, companyId));
+  const cashOf = (companyId: CompanyId): Money =>
+    getBalance(handle.state().accounting, companyId, ACCOUNTS.CASH);
 
   return {
     loansOf(companyId) {
@@ -105,14 +111,20 @@ export function createFinanceApi(handle: ServiceHandle<FinanceState>): FinanceAp
     availableCredit(companyId) {
       const bank = bankOf(content());
       if (bank === null || !hasEntity(handle.state().accounting, companyId)) return ZERO_MONEY;
-      return availableCreditFor(sheetOf(companyId), bank);
+      return availableCreditFor(sheetOf(companyId), cashOf(companyId), bank);
     },
     quoteLoan(companyId, principal, termMonths) {
       const pack = content();
       const bank = bankOf(pack);
       if (bank === null) return err({ code: 'no_bank', message: 'no bank is available' });
       const rate = policyRateOf(handle.services, pack);
-      return assessLoan(sheetOf(companyId), principal, termMonths, bank, rate);
+      return assessLoan(sheetOf(companyId), cashOf(companyId), principal, termMonths, bank, rate);
+    },
+    nextPayment(loanId) {
+      const loan = view().loans[loanId];
+      const bank = loan === undefined ? undefined : content().finance.banks[loan.bankId];
+      if (loan === undefined || bank === undefined) return null;
+      return previewNextPayment(loan, bank, handle.state().tick);
     },
     totalDebt(companyId) {
       return totalDebtIn(view(), companyId);

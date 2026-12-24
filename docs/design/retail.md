@@ -62,11 +62,16 @@ Invariant by construction: `Σ shelves[p].lot.quantity <= format.shelfCapacity`.
 
 ## 4. Commands (phase `apply`)
 
-| Type                       | Payload                                                                               | Rejections (in order)                                                                                                                                                                                                     | Effect / event                                                                                                                   |
-| -------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `store.build`              | `{ companyId, storeFormatId, cityId }`                                                | `not_owner`, `unknown_store_format`, `unknown_city`, `no_market` (economy.marketOfCity === null), `insufficient_cash`                                                                                                     | issue `StoreId`; post `capex(buildCost)`; `under_construction`, `completesTick = tick + constructionTicks`; emit `store.ordered` |
-| `store.set_price`          | `{ storeId, productId, price: Money \| null }`                                        | `unknown_store`, `not_owner`, `unknown_product`, `category_not_allowed` (product.category not in format.categories), `invalid_price` (price !== null && price < 1)                                                        | create the shelf line if absent (empty lot, no restock); set `price`; emit `store.price_set`                                     |
-| `store.set_restock_policy` | `{ storeId, productId, sourceFacilityId: FacilityId \| null, targetStock: Quantity }` | `unknown_store`, `not_owner`, `unknown_product`, `category_not_allowed`, `unknown_facility`, `facility_not_owner` (facility.ownerId !== issuer), `not_same_city`, `target_exceeds_capacity` (targetStock > shelfCapacity) | create the shelf line if absent; set `restock`; emit `store.restock_policy_set`                                                  |
+| Type                       | Payload                                                                               | Rejections (in order)                                                                                                                                                                                                                         | Effect / event                                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `store.build`              | `{ companyId, storeFormatId, cityId }`                                                | `not_owner`, `unknown_store_format`, `unknown_city`, `no_market` (economy.marketOfCity === null), `insufficient_cash`                                                                                                                         | issue `StoreId`; post `capex(buildCost)`; `under_construction`, `completesTick = tick + constructionTicks`; emit `store.ordered` |
+| `store.set_price`          | `{ storeId, productId, price: Money \| null }`                                        | `unknown_store`, `not_owner`, `unknown_product`, `category_not_allowed` (product.category not in format.categories), `no_market_demand`, `invalid_price` (price !== null && (price < 1 \|\| price > maxShelfPrice))                           | create the shelf line if absent (empty lot, no restock); set `price`; emit `store.price_set`                                     |
+| `store.set_restock_policy` | `{ storeId, productId, sourceFacilityId: FacilityId \| null, targetStock: Quantity }` | `unknown_store`, `not_owner`, `unknown_product`, `category_not_allowed`, `no_market_demand`, `unknown_facility`, `facility_not_owner` (facility.ownerId !== issuer), `not_same_city`, `target_exceeds_capacity` (targetStock > shelfCapacity) | create the shelf line if absent; set `restock`; emit `store.restock_policy_set`                                                  |
+
+`no_market_demand`: the store's market has no demand line for the product in content, so it could
+not be cleared (`sell` also skips such a line if an earlier save holds one). `maxShelfPrice =
+floor(Number.MAX_SAFE_INTEGER / format.shelfCapacity)`, so price times shelf units fits in `Money`.
+Ids from commands and service callers are looked up as own properties only.
 
 Facility checks use `ManufacturingApi.facility(id)` (read). Shelf lines are never deleted in M1.
 
@@ -91,8 +96,8 @@ Facility checks use `ManufacturingApi.facility(id)` (read). Shelf lines are neve
    `i` with `sold_i > 0`: `revenue = mulMoney(price, sold_i)`; `cogs = allocateMoney(lot.value, [sold_i,
 lot.quantity − sold_i])[0]`; issue `sold_i` from the lot; post `retailSale(revenue, cogs)` Dr 1000 /
    Cr 4000, Dr 5000 / Cr 1230 (`ref: { kind: 'store', id }`); `soldToday += sold_i`,
-   `revenueToday += revenue`; `unmetToday = quantity_i === sold_i ? clearing.demandAfter : 0`
-   (stockout signal); emit `store.sold { storeId, productId, quantity, revenue, cogs, price, referencePrice, stockout: boolean }`.
+   `revenueToday += revenue`; for every offer, `unmetToday = clearing.unfilled[i]` (the demand at
+   the line's own price that its stock could not serve; `> 0` is the stockout signal); emit `store.sold { storeId, productId, quantity, revenue, cogs, price, referencePrice, stockout: boolean }`.
    Implementation note: steps 1-3 run for all stores first, then step 4 runs per group, so every
    store's shelf is final before any clearing (this is what makes the M2 multi-store split fair).
 5. **Shrinkage.** If `format.shrinkagePerMille > 0`: `lost = floor(lot.quantity × perMille / 1000)`;
@@ -177,6 +182,8 @@ without it). **qa must pass `content`.**
 5. Goods conservation (invariant 4): per shelf line `received === Σ store.restocked.quantity (+ receive)`,
    `issued === Σ store.sold.quantity + shrunk`; qa verifies with the counters, not the event log.
 6. Daily: `soldToday <= lot.received`; `revenueToday === Σ price × sold` for the day (checked in owner tests).
+   With the economy slice in `state` (as in `world.state`): per (market, product), `Σ soldToday` over
+   stores `===` the market's `soldToday`, which catches a tally that is not reset.
 
 ## 10. Tests the owner must ship
 

@@ -17,7 +17,6 @@ export {
 } from './service.js';
 export { MANUFACTURING_COMMANDS, applyCommand, type CommandEnv } from './commands.js';
 export {
-  affordableUnits,
   chargeDepreciation,
   chargeOperatingCost,
   completeWip,
@@ -34,6 +33,7 @@ export {
   depreciationSchedule,
   newFacility,
   nextDepreciationCharge,
+  outputsPerBatch,
   pendingOutput,
   previewBuild,
   previewBuildCost,

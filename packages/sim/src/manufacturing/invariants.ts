@@ -30,7 +30,7 @@ import {
   type AccountCode,
 } from '../schema/index.js';
 import { ACCOUNTS } from '../accounting/index.js';
-import { pendingOutput, primaryOutput, wipBatchCount } from './facility.js';
+import { outputsPerBatch, pendingOutput, wipBatchCount } from './facility.js';
 
 export type ManufacturingInvariantCode =
   | 'lot.not_integer'
@@ -206,15 +206,13 @@ export function checkManufacturingInvariants(
         message: `target ${String(f.targetBatches)} > capacity ${String(type.capacity)}`,
       });
     }
-    // Storage: every product that is a primary output of the current or an in-flight recipe.
-    const primaries = new Set<ProductId>();
-    const current = f.recipeId === null ? undefined : content.recipes[f.recipeId];
-    if (current !== undefined) primaries.add(primaryOutput(current).product);
+    // Storage: every product held, or still to come out of work in progress (by-products included).
+    const stored = new Set<ProductId>(sortedKeys(f.outputs));
     for (const batch of f.wip) {
       const recipe = content.recipes[batch.recipeId];
-      if (recipe !== undefined) primaries.add(primaryOutput(recipe).product);
+      if (recipe !== undefined) for (const p of outputsPerBatch(recipe).keys()) stored.add(p);
     }
-    for (const p of [...primaries].sort()) {
+    for (const p of [...stored].sort()) {
       const held = f.outputs[p]?.quantity ?? 0;
       const total = held + pendingOutput(f.wip, content.recipes, p);
       if (total > type.storageCapacity) {

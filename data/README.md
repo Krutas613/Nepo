@@ -85,4 +85,4 @@ The level is capped at 1 + kappa = 1.3 (325).
 - City income is not authored: `City` has no income field in `schema-m1.md`. Filed as REQ-003 in
   `docs/schema-requests.md`.
 - `shrinkagePerMille` is 0 for the corner store (M1 rule); bread spoilage is deferred.
-- Wheat `elasticity` is 0 (raw, not sold to consumers). Bread is 0.6 (a staple, inelastic).
+- Wheat `elasticity` is 0 (raw, not sold to consumers). Bread is 1.5 (architect ruling, M1 follow-up: raised from 0.6 so that price gouging is no longer the dominant strategy; the stock-bound optimum is r = 1 + 0.8/1.5 ≈ 1.53).

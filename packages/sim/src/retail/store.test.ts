@@ -16,7 +16,6 @@ import {
   shelfUnits,
   shelfValue,
   shrinkageUnits,
-  unmetDemand,
 } from './store.js';
 import {
   BREAD,
@@ -140,14 +139,6 @@ describe('settleSale', () => {
     resetDay(line);
     expect([line.soldToday, line.revenueToday, line.unmetToday]).toEqual([0, 0, 0]);
     expect(line.lot.issued).toBe(2);
-  });
-});
-
-describe('unmetDemand', () => {
-  it('is the leftover demand only when the store sold out', () => {
-    expect(unmetDemand(50, 50, 120)).toBe(120);
-    expect(unmetDemand(50, 50, 0)).toBe(0);
-    expect(unmetDemand(50, 30, 120)).toBe(0);
   });
 });
 

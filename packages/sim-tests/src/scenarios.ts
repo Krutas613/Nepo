@@ -14,9 +14,10 @@ import {
   type ContentFiles,
   type Scenario,
 } from '@nepo/sim/schema';
+import { FUZZ_SCENARIO, fuzzDriver } from './fuzz.js';
 import { humanDriver } from './human-run.js';
 
-export const SCENARIO_NAMES = ['smoke', 'empty', 'vertical', 'human'] as const;
+export const SCENARIO_NAMES = ['smoke', 'empty', 'vertical', 'human', 'fuzz'] as const;
 export type ScenarioName = (typeof SCENARIO_NAMES)[number];
 
 export interface ScenarioSpec {
@@ -73,6 +74,10 @@ export function scenarioByName(
       scenario: name === 'smoke' ? SMOKE_SCENARIO : EMPTY_SCENARIO,
       systems: [accountingSystem],
     };
+  }
+  if (name === 'fuzz') {
+    if (data !== undefined) throw new Error('--data applies to --scenario vertical|human only');
+    return { name, scenario: FUZZ_SCENARIO, systems: DEFAULT_SYSTEMS, driver: fuzzDriver };
   }
   if (name === 'vertical' || name === 'human') {
     const scenario =

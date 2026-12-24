@@ -154,7 +154,11 @@ export function baselineDemand(demand: DeepReadonly<MarketDemand>, demandIndex: 
   return quantity(Math.floor(demand.baseDailyDemand * demandIndex));
 }
 
-/** `floor(demandRemaining x g(price / referencePrice))`: preview of a single seller's capture. */
+/**
+ * `floor(demandToday x g(price / referencePrice))`: the sole-seller estimate against the day's
+ * baseline (economy.md section 5, M1 follow-up). Not `demandRemaining`, which the day's clearing has
+ * already depleted whenever the UI reads it. Also the most one store can sell in a day at `price`.
+ */
 export function expectedCaptureFor(
   state: ReadonlyEconomyState,
   content: ReadonlyContent,
@@ -168,7 +172,7 @@ export function expectedCaptureFor(
     productOf(content, productId).elasticity,
     content.economy.pricing.maxCapture,
   );
-  return quantity(Math.floor(pm.demandRemaining * g));
+  return quantity(Math.floor(pm.demandToday * g));
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -352,6 +356,8 @@ export function advanceDay(
 
 export interface ConsumerClearing {
   sold: readonly Quantity[];
+  /** Aligned with the offers: demand at the offer's own price that its stock could not serve. */
+  unfilled: readonly Quantity[];
   referencePrice: Money;
   demandBefore: Quantity;
   demandAfter: Quantity;
@@ -397,6 +403,7 @@ export function clearConsumerMarketIn(
   pm.demandRemaining = quantity(Math.max(0, demandBefore - result.totalSold));
   return {
     sold: result.sold,
+    unfilled: result.unfilled,
     referencePrice: pm.referencePrice,
     demandBefore,
     demandAfter: pm.demandRemaining,

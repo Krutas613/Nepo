@@ -5,8 +5,18 @@
  * becomes money). Rates are plain floats, fixed for the life of a loan.
  */
 import { allocateMoney, scaleMoney } from '../accounting/index.js';
-import { DAYS_PER_YEAR } from '../engine/index.js';
-import { InvariantError, ZERO_MONEY, minMoney, subMoney, type Money } from '../schema/index.js';
+import { DAYS_PER_MONTH, DAYS_PER_YEAR, type DeepReadonly } from '../engine/index.js';
+import {
+  InvariantError,
+  ZERO_MONEY,
+  addMoney,
+  minMoney,
+  subMoney,
+  type Bank,
+  type Loan,
+  type LoanId,
+  type Money,
+} from '../schema/index.js';
 
 /** Grid that rates are rounded to (1e-6 = 0.01 basis points), ARCHITECTURE.md section 10. */
 export const RATE_GRID = 1_000_000;
@@ -61,6 +71,91 @@ export function amortisationSchedule(principal: Money, termMonths: number): Mone
 export function interestFor(outstanding: Money, annualRate: number, days: number): Money {
   if (outstanding <= 0 || days <= 0 || !(annualRate > 0)) return ZERO_MONEY;
   return scaleMoney(outstanding, (annualRate * days) / DAYS_PER_YEAR);
+}
+
+/**
+ * Days of loan interest an accrual at `tick` covers (finance.md section 6a, R1). The first accrual of
+ * a loan covers at least one day, so drawing and repaying on the same tick is not free. That minimum
+ * is a prepaid day: the accrual then stands at `drawnTick + 1`, so the day is never charged twice.
+ */
+export function accrualDays(
+  loan: Pick<DeepReadonly<Loan>, 'drawnTick' | 'lastAccrualTick'>,
+  tick: number,
+): number {
+  const days = tick - loan.lastAccrualTick;
+  return Math.max(days, loan.lastAccrualTick === loan.drawnTick ? 1 : 0);
+}
+
+/**
+ * Loan interest from the last accrual up to `tick` that is not in `accruedInterest` yet, at
+ * `annualRate` plus `latePenaltySpread` while payments are missed. The one computation behind the
+ * accrual itself, `payoffAmount` and `previewNextPayment`.
+ */
+export function unaccruedInterest(
+  loan: DeepReadonly<Loan>,
+  bank: Pick<DeepReadonly<Bank>, 'latePenaltySpread'>,
+  tick: number,
+): Money {
+  const rate = loan.annualRate + (loan.consecutiveMissed > 0 ? bank.latePenaltySpread : 0);
+  return interestFor(loan.outstanding, rate, accrualDays(loan, tick));
+}
+
+/**
+ * The smallest `loan.repay` amount that closes the loan when it is applied at `tick`: principal,
+ * accrued interest, and the interest the command itself accrues to date. `0` for a closed loan.
+ */
+export function payoffAmount(
+  loan: DeepReadonly<Loan>,
+  bank: Pick<DeepReadonly<Bank>, 'latePenaltySpread'>,
+  tick: number,
+): Money {
+  if (loan.status === 'closed') return ZERO_MONEY;
+  return addMoney(
+    addMoney(loan.outstanding, loan.accruedInterest),
+    unaccruedInterest(loan, bank, tick),
+  );
+}
+
+/** The next month-end payment of a loan as things stand (finance.md section 6). */
+export interface PaymentPreview {
+  loanId: LoanId;
+  /** The next month-end tick `>= tick` and `> drawnTick`: when the finance phase collects. */
+  dueTick: number;
+  principal: Money;
+  /** `loan.accruedInterest` today. */
+  interestAccrued: Money;
+  /** Interest still to accrue by `dueTick`. */
+  interestProjected: Money;
+  /** `principal + interestAccrued + interestProjected`. */
+  total: Money;
+  monthsRemaining: number;
+}
+
+/**
+ * What the finance phase will ask for at the next month end if nothing changes before then. `tick` is
+ * the next tick to run (`state.tick`). `null` for a closed loan. A `defaulted` loan still gets the
+ * figures, but the finance phase no longer collects them: check `loan.status`.
+ */
+export function previewNextPayment(
+  loan: DeepReadonly<Loan>,
+  bank: DeepReadonly<Bank>,
+  tick: number,
+): PaymentPreview | null {
+  if (loan.status === 'closed') return null;
+  const from = Math.max(tick, loan.drawnTick + 1);
+  const dueTick = from + (DAYS_PER_MONTH - 1 - (from % DAYS_PER_MONTH));
+  const principal = principalDue(loan.outstanding, loan.monthsRemaining);
+  const interestAccrued = loan.accruedInterest;
+  const interestProjected = unaccruedInterest(loan, bank, dueTick);
+  return {
+    loanId: loan.id,
+    dueTick,
+    principal,
+    interestAccrued,
+    interestProjected,
+    total: addMoney(principal, addMoney(interestAccrued, interestProjected)),
+    monthsRemaining: loan.monthsRemaining,
+  };
 }
 
 /** One day of overdraft interest on a negative cash balance (ADR-014). `0` when `cash >= 0`. */

@@ -194,11 +194,33 @@ linearity, which a test may assert.
 ## 6. Invariants and tests
 
 `checkLedgerInvariants(state)` returns `[]` or a list of `LedgerInvariantViolation`
-`{ code, entityId?, entryId?, message }` with `LedgerInvariantCode` one of `entity.unbalanced`
-(Σ balance !== 0), `entry.unbalanced`, `entry.invalid_line`, `entry.unknown_account`,
-`balance.unsafe`, `report.cashflow_mismatch`, `report.identity_mismatch`. (Named
-`LedgerInvariantViolation`, not `InvariantViolation`, so it reads unambiguously next to the engine's
-`InvariantError`; that name stays even under the namespace policy.)
+`{ code, entityId?, entryId?, message }`. (Named `LedgerInvariantViolation`, not `InvariantViolation`,
+so it reads unambiguously next to the engine's `InvariantError`; that name stays even under the
+namespace policy.) `LedgerInvariantCode`:
+
+| Code                       | Meaning                                                                                                 |
+| -------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `balance.unsafe`           | a balance is not a safe integer                                                                         |
+| `balance.journal_mismatch` | a balance is not `Σ(debit - credit)` of its journal lines                                               |
+| `entity.unbalanced`        | `Σ balance !== 0`                                                                                       |
+| `entry.invalid_line`       | a line without exactly one positive side                                                                |
+| `entry.unbalanced`         | `Σ debit !== Σ credit`                                                                                  |
+| `entry.unknown_account`    | no such ledger or account                                                                               |
+| `entry.out_of_order`       | an entry id not above the previous one (so ids are unique), or a tick below it                          |
+| `opening.journal_mismatch` | `monthOpening` / `yearOpening` is not the replayed balance after the last such close                    |
+| `report.cashflow_mismatch` | `netChange` differs from `closingCash - openingCash` or from the three sections                         |
+| `report.identity_mismatch` | `assets !== liabilities + equity`                                                                       |
+| `report.ledger_mismatch`   | any figure of a report differs from the journal replayed up to its tick (one violation per report)      |
+| `report.discontinuous`     | a missing, repeated, misplaced or misdated report (exactly one month, quarter, year per elapsed period) |
+
+The checker is stateless and replays the whole journal once per call (Milestone 1 keeps the full
+journal, every opening is 0). It relies on the close order of section 5: every entry of a day precedes
+that day's reports except the closing entry, recognised by `CLOSING_MEMO`. State alone cannot show two
+things, which belong to sim-tests: that the latest elapsed month was closed when nothing newer is in
+state (needs the current tick), and that a tick's balance changes equal that tick's lines (needs the
+previous tick). ADR-019 prunes the journal in Milestone 2: the replay then starts from
+`journalOpening`, and reports older than the retained journal keep only their internal identities and
+continuity.
 
 ## 7. Service implementation rules
 

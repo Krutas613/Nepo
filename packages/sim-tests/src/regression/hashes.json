@@ -1,5 +1,5 @@
 {
-  "description": "Final state hash per scenario and seed, 5 years (1800 ticks). smoke: SMOKE_SCENARIO + [accountingSystem]; vertical: VERTICAL_SLICE_SCENARIO + DEFAULT_SYSTEMS, no commands; human: the same plus src/human-run.ts. Regenerated for REQ-002 (schema v2 changed every hash). Change only deliberately; see README.",
+  "description": "Final state hash per scenario and seed, 5 years (1800 ticks). smoke: SMOKE_SCENARIO + [accountingSystem]; vertical: VERTICAL_SLICE_SCENARIO + DEFAULT_SYSTEMS, no commands; human: the same plus src/human-run.ts; fuzz: src/fuzz.ts. Change only deliberately; see README.",
   "years": 5,
   "scenarios": {
     "smoke": {
@@ -17,11 +17,18 @@
       "5": "f1e21fa45e26505d"
     },
     "human": {
-      "1": "a00775774d9ec64e",
-      "2": "b464eff4b371f78d",
-      "3": "e3a7bfd52bafbe6c",
-      "4": "e0e207120ceeba2b",
-      "5": "c91015b30a468e8a"
+      "1": "10a2784391ec3c0a",
+      "2": "7187594023327549",
+      "3": "ac0fdfe1e87f5628",
+      "4": "d3b23d26b68032ef",
+      "5": "99dd5207d54473ce"
+    },
+    "fuzz": {
+      "1": "8253c14aa2b9aa43",
+      "2": "bac7c4449737c54d",
+      "3": "7eb541973a9feeae",
+      "4": "edb9573dbef1cd2c",
+      "5": "bbcd167ea1fae62f"
     }
   }
 }

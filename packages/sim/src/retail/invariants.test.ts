@@ -60,6 +60,15 @@ describe('checkRetailInvariants', () => {
     }
   });
 
+  it('flags a day tally that differs from the market’s sales (ops-4)', () => {
+    const w = newWorld();
+    seedStore(w, { stock: 100, value: 12_345 });
+    const line = w.state.retail.stores[STORE_1]?.shelves[BREAD];
+    if (line === undefined) throw new Error('no line');
+    line.soldToday = quantity(1);
+    expect(codes(w)).toEqual(['shelf.sold_tally_mismatch']);
+  });
+
   it('skips capacity checks without content and flags an unknown format with it', () => {
     const w = newWorld();
     w.state.retail.stores[STORE_1] = makeStore(5000, 0, { formatId: 'mystery' as never });

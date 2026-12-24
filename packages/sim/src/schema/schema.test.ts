@@ -578,6 +578,55 @@ describe('snapshot', () => {
     expect(SnapshotEnvelopeSchema.safeParse(mutated(['scenario'], null)).success).toBe(false);
   });
 
+  describe('save-integrity fields (scenarioHash, systems)', () => {
+    const integrity = {
+      scenarioHash: 'fedcba9876543210',
+      systems: ['accounting', 'economy', 'retail'],
+    };
+    const withFields = (fields: Record<string, unknown>): unknown => ({
+      ...(JSON.parse(JSON.stringify(minimalSnapshot())) as Record<string, unknown>),
+      ...fields,
+    });
+    const schemas = [
+      ['SnapshotSchema', SnapshotSchema],
+      ['SnapshotEnvelopeSchema', SnapshotEnvelopeSchema],
+    ] as const;
+
+    it.each(schemas)('%s accepts and keeps both fields', (_name, schema) => {
+      expect(schema.parse(withFields(integrity))).toMatchObject(integrity);
+      expect(schema.parse(withFields({ systems: [] }))).toMatchObject({ systems: [] });
+    });
+
+    it.each(schemas)('%s loads a save written before the fields existed', (_name, schema) => {
+      const parsed = schema.parse(withFields({}));
+      expect(parsed).not.toHaveProperty('scenarioHash');
+      expect(parsed).not.toHaveProperty('systems');
+    });
+
+    it.each(schemas)('%s does not judge the order of systems', (_name, schema) => {
+      // The envelope is read before migrating, so a later SYSTEM_ORDER change must not make an
+      // older save unreadable. Comparing with the registered systems is `restore`'s job.
+      const systems = [...SYSTEM_ORDER].reverse();
+      expect(schema.parse(withFields({ systems }))).toMatchObject({ systems });
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['short scenarioHash', { scenarioHash: 'xyz' }],
+      ['null scenarioHash', { scenarioHash: null }],
+      ['undefined scenarioHash', { scenarioHash: undefined }],
+      ['unknown system id', { systems: ['accounting', 'banking'] }],
+      ['systems as a string', { systems: 'accounting' }],
+      ['undefined systems', { systems: undefined }],
+    ])('both schemas reject %s', (_label, fields) => {
+      for (const [, schema] of schemas) {
+        const result = schema.safeParse(withFields(fields));
+        expect(result.success).toBe(false);
+        // Rejected for its value, not as an unrecognised key.
+        expect(result.error?.issues[0]?.path[0]).toBe(Object.keys(fields)[0]);
+      }
+    });
+  });
+
   it('envelope schema passes state through unvalidated', () => {
     const raw = mutated(['state'], { legacy: true });
     expect(SnapshotSchema.safeParse(raw).success).toBe(false);

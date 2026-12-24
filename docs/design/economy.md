@@ -157,7 +157,8 @@ interface MarketOffer {
   brand: number; // placeholder, 0 in M1
 }
 interface MarketClearing {
-  sold: readonly Quantity[]; // aligned with offers; sold[i] <= offers[i].quantity
+  sold: readonly Quantity[]; // aligned with offers; sold[i] <= min(offers[i].quantity, floor(D × g_i))
+  unfilled: readonly Quantity[]; // aligned with offers; demand at offer i's own price its stock could not serve
   referencePrice: Money; // today's
   demandBefore: Quantity; // demandRemaining before this clearing
   demandAfter: Quantity;
@@ -175,7 +176,7 @@ interface EconomyApi {
   marketOfCity(cityId: CityId): MarketId | null;
   referencePrice(marketId: MarketId, productId: ProductId): Money; // InvariantError if unknown
   demandRemaining(marketId: MarketId, productId: ProductId): Quantity;
-  expectedCapture(marketId: MarketId, productId: ProductId, price: Money): Quantity; // floor(demandRemaining · g(r)); UI/AI preview, no side effects
+  expectedCapture(marketId: MarketId, productId: ProductId, price: Money): Quantity; // floor(demandToday · g(r)); UI/AI preview, no side effects
   quoteRaw(productId: ProductId, quantity: Quantity): RawQuote; // unitPrice from CommodityState; total = mulMoney(unitPrice, quantity)
   // writes (via handle.slice()); legal only in phase `market` (clear) / `production` (buyRaw) — the service checks handle.date()/phase via caller discipline, documented, not enforced
   clearConsumerMarket(
@@ -193,21 +194,31 @@ store's offer first; M1 has 0 or 1 offer):
 1. `D = demandRemaining`. For each offer `i` in array order: `g_i = g(price_i / referencePrice)`,
    `w_i = quantity_i > 0 ? g_i : 0`.
 2. `W = Σ w_i`. If `W === 0` every `sold_i = 0`. Otherwise `want_i = floor(D × g_i × (w_i / W))`,
-   `sold_i = min(want_i, quantity_i)`. One redistribution pass (M2 relevance, harmless in M1): spill
-   `= Σ (want_i − sold_i)` is offered to sellers with remaining stock in array order, each taking
-   `min(spill, quantity_i − sold_i)`, but the grand total never exceeds `floor(D × max_i g_i)`.
+   `sold_i = min(want_i, quantity_i)`, `unfilled_i = want_i − sold_i`. One redistribution pass:
+   spill `= Σ unfilled_i` is offered to sellers with remaining stock in array order, each taking
+   `min(spill, quantity_i − sold_i, floor(D × g_i) − sold_i)`: a seller never sells beyond its
+   **own** demand curve, so a seller with `g_i = 0` receives nothing (M1 review, ops-1; the earlier
+   uncapped pass let a sold-out cheap store push its buyers to a store at any price).
 3. Tallies: `offeredToday += Σ quantity_i × min(1, g_i)`; `soldToday += Σ sold_i`;
    `demandRemaining = quantity(max(0, D − Σ sold_i))`.
-4. Return `{ sold, referencePrice, demandBefore: D, demandAfter: demandRemaining }`. No events
+4. Return `{ sold, unfilled, referencePrice, demandBefore: D, demandAfter: demandRemaining }`.
+   `unfilled_i` is the first-pass value from step 2: the buyers who came to offer `i` at its own
+   price and found the shelf empty. It is `> 0` only if the offer sold out, is 0 for an offer that
+   received spill, an empty offer or a priced-out offer, and is split by `w_i / W`, so stores do not
+   each report the same remainder. Buyers who then bought elsewhere in the spill pass still count
+   as unfilled for the store that turned them away. Retail uses it for `unmetToday`. No events
    (retail emits `store.sold`). Unknown market/product: `InvariantError('economy.unknown_market')`.
    An offer whose `productId` differs from the clearing's product is a caller bug:
    `InvariantError('economy.offer_product_mismatch')`.
 
 Sold bound (as built, accepted; the earlier "sold ≤ D" wording was wrong): a seller below the
-reference price has `g > 1`, so one clearing may sell more than `D`. The exact bound per clearing is
-`Σ sold ≤ floor(D × max_i g_i) ≤ floor(D × maxCapture)`, and `demandRemaining` floors at 0.
+reference price has `g > 1`, so one clearing may sell more than `D`. The exact bounds per clearing
+are `sold_i ≤ min(quantity_i, floor(D × g_i))` for every offer, `sold_i + unfilled_i ≤ floor(D × g_i)`
+and `Σ sold ≤ floor(D × max_i g_i) ≤ floor(D × maxCapture)`; `demandRemaining` floors at 0. Because
+`expectedCapture(price) = floor(demandToday × g)`, a store's sales for the day never exceed
+`expectedCapture` at its price.
 
-**Preview correction (M1 follow-up, code change required).** `expectedCapture` /
+**Preview correction (M1 follow-up, landed).** `expectedCapture` /
 `expectedCaptureFor` were specified against `demandRemaining`, which is already depleted by the
 day's clearing whenever it is read between ticks (the only time the UI reads it), so the preview
 understates capture by exactly what was sold. The preview is redefined as the sole-seller estimate
@@ -267,6 +278,9 @@ are exact.
   in section 8 hold every tick and `|Δlevel| ≤ 2ακ`.
 - Clearing table: `g(r)` at `r ∈ {0.5, 1, 1 + 1/ε, 2}`; two offers split by `w_i/W` with the spill
   pass; `demandRemaining` decreases by `Σ sold`; a second clearing the same day sees reduced demand.
+- Per-seller bound (M1 review, ops-1/ops-2): fast-check over random offer books including
+  zero-stock, one-unit and extreme-price offers: `sold_i ≤ min(quantity_i, floor(D × g_i))`,
+  `g_i = 0 ⇒ sold_i = 0`, `sold_i + unfilled_i ≤ floor(D × g_i)`, `unfilled_i > 0 ⇒ sold_i = quantity_i`.
 - Commodity: 30 days buying `2 × V0` raises `unitPrice` monotonically and bounded; `buyRaw` emits and
   records; `quoteRaw(q).total === mulMoney(unitPrice, q)`.
 - Determinism: two worlds, same seed, same scripted calls, identical `hashState` per tick; snapshot at

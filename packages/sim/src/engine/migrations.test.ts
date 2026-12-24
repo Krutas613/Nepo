@@ -11,7 +11,7 @@ import {
   WorldStateSchema,
   type WorldState,
 } from '../schema/index.js';
-import { hashState } from './hash.js';
+import { hashState, hashValue } from './hash.js';
 import {
   addChartAccountsV2,
   migrateSnapshot,
@@ -30,13 +30,13 @@ import { step } from './world.js';
  * untyped `economy`/`retail` values (legal in v1; step 1 must replace them) and an untyped `ai`
  * slice (must survive). Balances: 1000 = 100,000,000 - 4,000,000 + 5,000,000; 1210 = 4,000,000 -
  * 3,000,000; 3000 = -100,000,000; 4000 = -5,000,000; 5000 = 3,000,000 (sum 0). The scenario has no
- * `content` (v1). The hash is deliberately not the state's: it is not checked after a migration.
+ * `content` (v1). The hash is that of the v1 state, as computed by the schema-v1 engine.
  */
 const V1_SNAPSHOT_JSON = `{
   "format": "nepo/snapshot",
   "schemaVersion": 1,
   "engineVersion": "0.1.0",
-  "hash": "0123456789abcdef",
+  "hash": "f6e05065c89f4f84",
   "scenario": {
     "id": "smoke",
     "name": "Smoke test",
@@ -187,6 +187,16 @@ function migrated(): WorldState {
 const prefixed = (record: Record<string, number>): Record<string, number> =>
   Object.fromEntries(Object.entries(record).map(([k, v]) => [`a${k}`, v]));
 
+function codeOf(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (e) {
+    expect(e).toBeInstanceOf(SnapshotError);
+    return (e as SnapshotError).code;
+  }
+  throw new Error('expected a throw');
+}
+
 const sum = (values: readonly number[]): number => values.reduce((a, b) => a + b, 0);
 
 describe('MIGRATIONS[1] (v1 -> v2)', () => {
@@ -309,14 +319,13 @@ describe('MIGRATIONS[1] (v1 -> v2)', () => {
     expect(result.data?.scenario.content).toEqual(EMPTY_CONTENT_PACK);
   });
 
-  it('steps 2-3 are idempotent, and re-running the whole step on its output is a no-op', () => {
+  it('steps 2-3 are idempotent, and the whole step refuses its own output', () => {
     const once = migrated();
     expect(addChartAccountsV2(rekeyAccountCodesV2(once))).toEqual(once);
     expect(rekeyAccountCodesV2(once)).toEqual(once);
     expect(addChartAccountsV2(once)).toEqual(once);
-    // Step 1 is also a fixed point here because the migrated typed slices are empty.
-    expect(migrateV1ToV2(once)).toEqual(once);
-    expect(hashState(migrateV1ToV2(once) as WorldState)).toBe(hashState(once));
+    // Step 1 would empty the domain slices of a real v2 state.
+    expect(codeOf(() => migrateV1ToV2(once))).toBe('invalid');
   });
 
   it('step 3 keeps an existing a1205/a1230 account and its openings', () => {
@@ -371,18 +380,29 @@ describe('MIGRATIONS[1] (v1 -> v2)', () => {
 });
 
 describe('restore of a v1 snapshot', () => {
-  it('migrates, skips the hash check, validates and yields a v2 world', () => {
+  it('checks the hash of the raw v1 state, migrates, validates and yields a v2 world', () => {
     const world = restore(JSON.parse(V1_SNAPSHOT_JSON) as unknown, []);
     expect(world.state).toEqual(migrated());
     expect(world.scenario.content).toEqual(EMPTY_CONTENT_PACK);
     const resaved = snapshot(world);
     expect(resaved.schemaVersion).toBe(SCHEMA_VERSION);
     expect(SnapshotSchema.safeParse(resaved).success).toBe(true);
-    // The v2 resave round-trips with the hash check on.
     expect(hashState(restore(resaved, []).state)).toBe(hashState(world.state));
   });
 
-  it('the hash is still checked for v2 snapshots', () => {
+  it('hash_mismatch for a tampered v1 state: an old version does not skip the check', () => {
+    const snap = v1Snapshot();
+    const accounting = snap.state['accounting'] as { entities: Record<string, V1Ledger> };
+    accounting.entities['co_000001']!.accounts['1000']!.balance *= 10;
+    expect(codeOf(() => restore(snap, []))).toBe('hash_mismatch');
+  });
+
+  it('a v2 save relabelled v1 is refused instead of losing its domain slices', () => {
+    const resaved = snapshot(restore(JSON.parse(V1_SNAPSHOT_JSON) as unknown, []));
+    expect(codeOf(() => restore({ ...resaved, schemaVersion: 1 }, []))).toBe('invalid');
+  });
+
+  it('the hash is checked for v2 snapshots', () => {
     const resaved = snapshot(restore(JSON.parse(V1_SNAPSHOT_JSON) as unknown, []));
     const tampered = { ...resaved, hash: '0123456789abcdef' };
     expect(() => restore(tampered, [])).toThrow(SnapshotError);
@@ -402,12 +422,7 @@ describe('restore of a v1 snapshot', () => {
   it('an invalid v1 state is rejected as invalid after migration', () => {
     const snap = v1Snapshot();
     snap.state['tick'] = -1;
-    try {
-      restore(snap, []);
-      expect.unreachable();
-    } catch (e) {
-      expect(e).toBeInstanceOf(SnapshotError);
-      expect((e as SnapshotError).code).toBe('invalid');
-    }
+    snap['hash'] = hashValue(snap.state);
+    expect(codeOf(() => restore(snap, []))).toBe('invalid');
   });
 });

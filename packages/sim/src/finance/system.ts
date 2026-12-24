@@ -58,7 +58,13 @@ export const financeSystem: System<FinanceState> = {
             break;
           }
           case 'loan.repay': {
-            const result = repayLoan(ctx.slice, env, command.issuer, command.payload);
+            const result = repayLoan(
+              ctx.slice,
+              env,
+              ctx.scenario.content,
+              command.issuer,
+              command.payload,
+            );
             if (!result.ok) ctx.reject(command, result.error.code, result.error.message);
             break;
           }

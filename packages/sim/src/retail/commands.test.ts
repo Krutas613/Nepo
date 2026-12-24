@@ -58,6 +58,7 @@ function base(over: Partial<RestockFacts> = {}): RestockFacts {
     store: makeStore(),
     format: GROCERY_FORMAT,
     product: bread,
+    marketHasDemand: true,
     sourceFacilityId: FACILITY_1,
     facility: { id: FACILITY_1, ownerId: OWNER, cityId: SPRINGFIELD } as unknown as Facility,
     targetStock: quantity(100),
@@ -71,6 +72,7 @@ describe('validateSetPrice', () => {
     store: makeStore(),
     format: GROCERY_FORMAT,
     product: bread,
+    marketHasDemand: true,
     ...over,
   });
   const code = (r: ReturnType<typeof validateSetPrice>) => (r.ok ? 'ok' : r.error.code);
@@ -88,6 +90,9 @@ describe('validateSetPrice', () => {
     expect(code(validateSetPrice(facts({ product: undefined }), money(0)))).toBe('unknown_product');
     expect(code(validateSetPrice(facts({ product: grain }), money(0)))).toBe(
       'category_not_allowed',
+    );
+    expect(code(validateSetPrice(facts({ marketHasDemand: false }), money(0)))).toBe(
+      'no_market_demand',
     );
     expect(code(validateSetPrice(facts(), money(0)))).toBe('invalid_price');
     expect(code(validateSetPrice(facts(), -5 as never))).toBe('invalid_price');
@@ -128,6 +133,9 @@ describe('validateSetRestockPolicy', () => {
     );
     expect(code(validateSetRestockPolicy(base({ product: grain, facility: null })))).toBe(
       'category_not_allowed',
+    );
+    expect(code(validateSetRestockPolicy(base({ marketHasDemand: false, facility: null })))).toBe(
+      'no_market_demand',
     );
     expect(code(validateSetRestockPolicy(base({ facility: null, targetStock: over })))).toBe(
       'unknown_facility',

@@ -1,8 +1,11 @@
+import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { ACCOUNTS } from '../accounting/index.js';
 import {
+  InvariantError,
   M1_CONTENT_PACK,
   money,
+  productId,
   quantity,
   recipeId,
   type ContentPack,
@@ -10,7 +13,8 @@ import {
   type Facility,
   type WipBatch,
 } from '../schema/index.js';
-import { newFacility } from './facility.js';
+import { applyCommand } from './commands.js';
+import { newFacility, primaryOutput } from './facility.js';
 import { checkManufacturingInvariants } from './invariants.js';
 import { emptyLot, lotFor, receiveIntoLot } from './lots.js';
 import { insertWip, runFacilityDay, chargeDepreciation } from './production.js';
@@ -22,6 +26,7 @@ import {
   GRAIN,
   PLAYER,
   SPRINGFIELD,
+  cmd,
   contentWith,
   makeHarness,
   operatingBakery,
@@ -151,7 +156,7 @@ describe('starvation table (section 5, StarvedReason)', () => {
     expect(starved(h)).toEqual([]);
   });
 
-  it('capacity: batches in progress occupy slots', () => {
+  it('slots occupied by the plant own batches limit starts without starving it', () => {
     const h = makeHarness();
     const wip: WipBatch = {
       recipeId: BAKE_BREAD,
@@ -163,10 +168,19 @@ describe('starvation table (section 5, StarvedReason)', () => {
     const f = operatingBakery(h, 5, { wip: [wip] });
     h.tick = 1;
     runDays(h, f, 1);
-    expect(f.starvedReason).toBe('capacity');
     // the new batch (done at tick 3) sorts ahead of the old one (tick 5)
     expect(f.wip.map((b) => b.batches)).toEqual([2, 3]);
-    expect(starved(h)[0]?.payload).toMatchObject({ reason: 'capacity', wanted: 5, started: 2 });
+    expect(f.starvedReason).toBeNull();
+    expect(starved(h)).toEqual([]);
+  });
+
+  it('a plant running flat out on a 2-tick recipe never warns about capacity', () => {
+    const h = makeHarness({ content: contentWith({ storageCapacity: quantity(100_000) }) });
+    const f = operatingBakery(h, 5);
+    runDays(h, f, 10, () => {
+      expect(f.starvedReason).toBeNull();
+    });
+    expect(starved(h)).toEqual([]);
   });
 
   it('storage_full', () => {
@@ -190,15 +204,15 @@ describe('starvation table (section 5, StarvedReason)', () => {
     expect(f.starvedReason).toBe('storage_full');
   });
 
-  it('no_inputs: a huge input price means cash buys nothing', () => {
+  it('no_cash: a huge input price means cash buys nothing', () => {
     const h = makeHarness({ price: 1_000_000_000 });
     const f = operatingBakery(h, 2);
     runDays(h, f, 1);
-    expect(f.starvedReason).toBe('no_inputs');
+    expect(f.starvedReason).toBe('no_cash');
     expect(f.wip).toEqual([]);
     expect(h.bought).toEqual([]);
     expect(h.balance(ACCOUNTS.INVENTORY_RAW)).toBe(0);
-    expect(starved(h)[0]?.payload).toMatchObject({ reason: 'no_inputs', wanted: 2, started: 0 });
+    expect(starved(h)[0]?.payload).toMatchObject({ reason: 'no_cash', wanted: 2, started: 0 });
   });
 
   it('no_cash: labour is discretionary and scales the start down', () => {
@@ -212,17 +226,42 @@ describe('starvation table (section 5, StarvedReason)', () => {
     expect(starved(h)[0]?.payload).toMatchObject({ reason: 'no_cash', wanted: 3, started: 1 });
   });
 
-  it('a partial purchase never takes discretionary spend below zero cash', () => {
+  it('buys inputs only for batches whose labour it can also pay', () => {
+    // one batch = 50 grain x 30 + 5,000 labour = 6,500
+    const h = makeHarness({ cash: 14_000 });
+    const f = operatingBakery(h, 5);
+    runDays(h, f, 1);
+    expect(h.bought).toEqual([{ productId: GRAIN, quantity: 100, total: 3_000 }]);
+    expect(f.wip.map((b) => b.batches)).toEqual([2]);
+    expect(f.inputs[GRAIN]?.quantity).toBe(0);
+    expect(f.starvedReason).toBe('no_cash');
+    expect(starved(h)[0]?.payload).toMatchObject({ reason: 'no_cash', wanted: 5, started: 2 });
+    expect(violations(h, f)).toEqual([]);
+  });
+
+  it('buys nothing when not even one whole batch is affordable', () => {
     const h = makeHarness({ cash: 2_000 });
     const f = operatingBakery(h, 2);
     runDays(h, f, 1);
-    expect(h.bought).toEqual([{ productId: GRAIN, quantity: 66, total: 1_980 }]);
-    expect(f.inputs[GRAIN]?.quantity).toBe(66);
-    expect(f.wip).toEqual([]); // 66 grain is one batch of inputs, but labour 5,000 > 20 cash
+    expect(h.bought).toEqual([]);
+    expect(f.wip).toEqual([]);
     expect(f.starvedReason).toBe('no_cash');
     // only the non-discretionary opex may (and does) take cash negative
-    expect(h.cash()).toBe(2_000 - 1_980 - 20_000);
+    expect(h.cash()).toBe(2_000 - 20_000);
     expect(violations(h, f)).toEqual([]);
+  });
+
+  it('starts exactly floor(cash / batch cost) batches', () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 40_000 }), (cash) => {
+        const h = makeHarness({ cash });
+        const f = operatingBakery(h, 5);
+        runDays(h, f, 1);
+        const n = Math.min(5, Math.floor(cash / 6_500));
+        expect(f.wip.reduce((t, b) => t + b.batches, 0)).toBe(n);
+        expect(h.bought.reduce((t, b) => t + b.quantity, 0)).toBe(n * 50);
+      }),
+    );
   });
 
   it('negative cash buys nothing', () => {
@@ -301,6 +340,75 @@ describe('batch value allocation', () => {
   });
 });
 
+describe('storage with by-products', () => {
+  const BRAN = productId('bran');
+  const MILL_BRAN = recipeId('mill_bran');
+  /** bake_bread also yields 30 bran per batch; mill_bran makes bran as its primary output. */
+  const content = (storage: number): ContentPack => {
+    const base = contentWith({ storageCapacity: quantity(storage) });
+    const bread = base.recipes[BAKE_BREAD]!;
+    return {
+      ...base,
+      recipes: {
+        [BAKE_BREAD]: {
+          ...bread,
+          outputs: [
+            { product: BREAD, quantity: quantity(100) },
+            { product: BRAN, quantity: quantity(30) },
+          ],
+        },
+        [MILL_BRAN]: {
+          ...bread,
+          id: MILL_BRAN,
+          outputs: [{ product: BRAN, quantity: quantity(7) }],
+        },
+      },
+    };
+  };
+
+  it('a full by-product store stops production, counting work in progress', () => {
+    const h = makeHarness({ content: content(2_000) });
+    const f = operatingBakery(h, 5);
+    receiveIntoLot(lotFor(f.outputs, BRAN), 1_940, money(0));
+    runDays(h, f, 1);
+    expect(f.wip.map((b) => b.batches)).toEqual([2]); // room 60 bran = 2 batches
+    expect(f.starvedReason).toBe('storage_full');
+    runDays(h, f, 1); // the 60 pending bran leave no room
+    expect(f.wip.map((b) => b.batches)).toEqual([2]);
+  });
+
+  it('the invariant reports an overflowing by-product', () => {
+    const h = makeHarness({ content: content(2_000) });
+    const f = operatingBakery(h, 0);
+    receiveIntoLot(lotFor(f.outputs, BRAN), 2_001, money(0));
+    expect(
+      checkManufacturingInvariants({ tick: 0, manufacturing: stateOf(f) }, h.content),
+    ).toMatchObject([{ code: 'facility.storage_exceeded', productId: BRAN }]);
+  });
+
+  it('property: no recipe switching sequence overflows storage or breaks an invariant', () => {
+    const recipes = fc.constantFrom(BAKE_BREAD, MILL_BRAN, null);
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 30, max: 600 }),
+        fc.array(recipes, { minLength: 1, maxLength: 30 }),
+        (storage, sequence) => {
+          const h = makeHarness({ content: content(storage) });
+          const f = operatingBakery(h, 5);
+          for (const next of sequence) {
+            f.recipeId = next;
+            runDays(h, f, 1);
+            expect(violations(h, f)).toEqual([]);
+            for (const lot of Object.values(f.outputs)) {
+              expect(lot.quantity).toBeLessThanOrEqual(storage);
+            }
+          }
+        },
+      ),
+    );
+  });
+});
+
 describe('edge cases', () => {
   it('a zero-input, zero-labour recipe produces goods at zero cost with no postings', () => {
     const base = contentWith({ storageCapacity: quantity(100_000) });
@@ -330,6 +438,54 @@ describe('edge cases', () => {
     expect(f.outputs[BREAD]?.quantity).toBe(100);
     expect(f.wip).toEqual([]);
     expect(violations(h, f)).toEqual([]);
+  });
+
+  it('switching recipes with work in progress completes each batch under its own recipe', () => {
+    const CAKE = productId('cake');
+    const BAKE_CAKE = recipeId('bake_cake');
+    const base = contentWith({ storageCapacity: quantity(100_000) });
+    const bread = base.recipes[BAKE_BREAD]!;
+    const h = makeHarness({
+      content: {
+        ...base,
+        recipes: {
+          [BAKE_BREAD]: bread,
+          [BAKE_CAKE]: {
+            ...bread,
+            id: BAKE_CAKE,
+            outputs: [{ product: CAKE, quantity: quantity(40) }],
+          },
+        },
+      },
+    });
+    const f = operatingBakery(h, 1);
+    runDays(h, f, 1); // bread in progress
+    applyCommand(
+      stateOf(f),
+      cmd({
+        type: 'facility.set_recipe',
+        issuer: PLAYER,
+        payload: { facilityId: FAC, recipeId: BAKE_CAKE },
+      }),
+      h.cmdEnv(),
+    );
+    h.events.length = 0;
+    runDays(h, f, 2); // tick 2: the bread batch is due; the cake batch of tick 1 is not
+    expect(f.outputs[BREAD]).toMatchObject({ quantity: 100, value: 6_500 });
+    expect(f.outputs[CAKE]?.quantity).toBe(0);
+    const done = h.events.filter((e) => e.type === 'production.completed');
+    expect(done.map((e) => e.payload)).toMatchObject([
+      { recipeId: BAKE_BREAD, outputs: [{ productId: BREAD, quantity: 100, cost: 6_500 }] },
+    ]);
+    runDays(h, f, 1);
+    expect(f.outputs[CAKE]).toMatchObject({ quantity: 40, value: 6_500 });
+    expect(violations(h, f)).toEqual([]);
+  });
+
+  it('a recipe without outputs is an InvariantError', () => {
+    const recipe = { ...M1_CONTENT_PACK.recipes[BAKE_BREAD]!, outputs: [] };
+    expect(() => primaryOutput(recipe)).toThrow(InvariantError);
+    expect(() => primaryOutput(recipe)).toThrow(/no outputs/);
   });
 
   it('insertWip keeps ascending completesTick, FIFO among equals', () => {

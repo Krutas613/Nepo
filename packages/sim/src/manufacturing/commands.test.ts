@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ACCOUNTS } from '../accounting/index.js';
 import { cityId, facilityId, facilityTypeId, quantity, recipeId } from '../schema/index.js';
 import { applyCommand, MANUFACTURING_COMMANDS } from './commands.js';
+import { previewBuild, previewBuildCost } from './facility.js';
 import {
   BAKE_BREAD,
   BAKERY,
@@ -47,6 +48,31 @@ describe('facility.build', () => {
     expect(h.acct.journal).toHaveLength(1); // opening capital only: nothing posted
     expect(h.cash()).toBe(1_000);
     expect(h.events).toEqual([]);
+  });
+
+  it('rejects ids that only exist on Object.prototype', () => {
+    const h = makeHarness();
+    const state = stateOf();
+    const before = h.cash();
+    applyCommand(state, build(PLAYER, PLAYER, BAKERY, cityId('constructor')), h.cmdEnv());
+    applyCommand(state, build(PLAYER, PLAYER, facilityTypeId('constructor')), h.cmdEnv());
+    expect(h.rejections.map((r) => r.code)).toEqual(['unknown_city', 'unknown_facility_type']);
+    expect(h.cash()).toBe(before);
+    expect(Object.keys(state.facilities)).toEqual([]);
+
+    applyCommand(state, build(), h.cmdEnv());
+    applyCommand(
+      state,
+      cmd({
+        type: 'facility.set_recipe',
+        issuer: PLAYER,
+        payload: { facilityId: facilityId('fa_000001'), recipeId: recipeId('constructor') },
+      }),
+      h.cmdEnv(),
+    );
+    expect(h.rejections.at(-1)?.code).toBe('unknown_recipe');
+    expect(previewBuild(h.content, facilityTypeId('constructor'))).toBeNull();
+    expect(previewBuildCost(h.content, facilityTypeId('constructor'))).toBeNull();
   });
 
   it('posts exactly one capex entry, reduces cash by buildCost, issues an id and emits facility.ordered', () => {

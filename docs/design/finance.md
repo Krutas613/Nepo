@@ -76,16 +76,17 @@ appears later (M2 subsidiaries) gets its record on first use via `creditOf(compa
 
 ## 4. Underwriting (pure function `assessLoan`, used by `apply` and `FinanceApi.quoteLoan`)
 
-Inputs: `bs = accounting.balanceSheet(companyId)` (live, computed from balances), `principal`,
+Inputs: `bs = accounting.balanceSheet(companyId)` and `cash = accounting.cash(companyId)` (live), `principal`,
 `termMonths`, `bank`, `policyRate = economy.policyRate()`.
 
 ```
-equity      = bs.equity;  debt = bs.liabilities
+equity      = bs.equity
 reject 'invalid_term'        unless minTermMonths <= termMonths <= maxTermMonths
 reject 'below_minimum'       if principal < minPrincipal
 reject 'insufficient_equity' if equity < bank.minEquity
 reject 'principal_too_large' if principal > scaleMoney(equity, maxPrincipalToEquity)
-leverage = (debt + principal) / equity          // float; equity > 0 here
+debtAfter = effectiveDebt(bs.liabilities, cash, principal)   // counts the overdraft: section 6a, R2
+leverage = debtAfter / equity                  // float; equity > 0 here
 tier     = first tier with leverage <= maxLeverage; reject 'leverage_exceeded' if none
 rate     = policyRate + tier.spread            // float, fixed for the life of the loan
 ```
@@ -95,10 +96,10 @@ Statements are read live from the ledger (M1); M3 ratings will read `accounting.
 
 ## 5. Commands (phase `apply`)
 
-| Type           | Payload                                               | Rejections (in order)                                                                                                                      | Effect / event                                                                                                                                                                                                                                                                                                    |
-| -------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `loan.request` | `{ companyId, principal: Money, termMonths: number }` | `not_owner`, `no_bank` (content has no bank), then the `assessLoan` codes above                                                            | issue `LoanId`; post `loanDrawdown(principal)` Dr 1000 / Cr 2500 (`ref: { kind: 'loan', id }`); `Loan { outstanding = principal, accruedInterest 0, monthsRemaining = termMonths, drawnTick = lastAccrualTick = tick, status 'active' }`; emit `loan.issued`                                                      |
-| `loan.repay`   | `{ loanId, amount: Money }`                           | `unknown_loan`, `not_owner`, `loan_not_active`, `invalid_amount` (amount < 1), `insufficient_cash` (cash < amount; discretionary, ADR-014) | `interestPart = min(amount, accruedInterest)`, `principalPart = min(amount − interestPart, outstanding)`; post `loanRepayment(principalPart, interestPart)`; update; if `outstanding === 0 && accruedInterest === 0`: `status = 'closed'`, emit `loan.closed`; emit `loan.repaid { loanId, principal, interest }` |
+| Type           | Payload                                               | Rejections (in order)                                                                                                                      | Effect / event                                                                                                                                                                                                                                                                                                                                                        |
+| -------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `loan.request` | `{ companyId, principal: Money, termMonths: number }` | `not_owner`, `no_bank` (content has no bank), then the `assessLoan` codes above                                                            | issue `LoanId`; post `loanDrawdown(principal)` Dr 1000 / Cr 2500 (`ref: { kind: 'loan', id }`); `Loan { outstanding = principal, accruedInterest 0, monthsRemaining = termMonths, drawnTick = lastAccrualTick = tick, status 'active' }`; emit `loan.issued`                                                                                                          |
+| `loan.repay`   | `{ loanId, amount: Money }`                           | `unknown_loan`, `not_owner`, `loan_not_active`, `invalid_amount` (amount < 1), `insufficient_cash` (cash < amount; discretionary, ADR-014) | accrue interest to this tick (section 6a, R1), then `interestPart = min(amount, accruedInterest)`, `principalPart = min(amount − interestPart, outstanding)`; post `loanRepayment(principalPart, interestPart)`; update; if `outstanding === 0 && accruedInterest === 0`: `status = 'closed'`, emit `loan.closed`; emit `loan.repaid { loanId, principal, interest }` |
 
 Both are applied fully or rejected. A single company may hold several loans.
 
@@ -113,11 +114,9 @@ Both are applied fully or rejected. A single company may hold several loans.
    if `overdraftAccrued > 0`: post `loanRepayment(ZERO_MONEY, overdraftAccrued)` (Dr 2100 / Cr 1000),
    zero it (non-discretionary).
 2. **Loan accrual (month end, loans `active` or `defaulted` with `outstanding > 0`).** On `isMonthEnd`
-   and `tick > drawnTick`: `days = tick − lastAccrualTick` (1..30, prorates the first period);
-   `rate = annualRate + (consecutiveMissed > 0 ? latePenaltySpread : 0)`;
-   `interest = scaleMoney(outstanding, rate × days / 360)`; if `> 0` post `interestAccrual(interest)`;
-   `accruedInterest += interest`; `lastAccrualTick = tick`. Interest does not compound (accrues on
-   principal only).
+   and `tick > drawnTick`: `accrueTo(loan, tick)` (section 6a, R1), which `loan.repay` also calls, so
+   `days` counts from the last accrual of either kind (0..30, prorates the first period). Interest
+   does not compound (accrues on principal only).
 3. **Scheduled payment (month end, `active` loans, same tick, after 2).**
    `principalDue = monthsRemaining <= 1 ? outstanding : allocateMoney(outstanding, [1, monthsRemaining − 1])[0]`
    (straight-line amortisation; annuity would need `pow`); `due = principalDue + accruedInterest`.
@@ -132,7 +131,7 @@ Both are applied fully or rejected. A single company may hold several loans.
 
 Within a month-end tick the order is: overdraft accrual/settlement, then per loan accrual then
 payment, so the payment includes the month's interest and the ledger shows one accrual and one
-payment per loan per month.
+payment per loan per month (plus one of each per early repayment).
 
 As built (M1 review, accepted):
 
@@ -157,8 +156,8 @@ As built (M1 review, accepted):
   over `handle.state().accounting`: same function as `AccountingApi.balanceSheet`, no private copy.
   Permitted for reads (ARCHITECTURE.md section 1); writes always go through the service.
 
-**Payment preview (M1 follow-up, code change required).** The UI currently recomputes the schedule
-and the month-end timing itself, which will drift. Finance exports, from its barrel, the pure
+**Payment preview (M1 follow-up, implemented).** The UI recomputed the schedule and the month-end
+timing itself, which would drift. Finance exports, from its barrel, the pure
 function the phase itself uses:
 
 ```ts
@@ -180,8 +179,12 @@ function amortisationSchedule(principal: Money, termMonths: number): Money[]; //
 ```
 
 `FinanceApi.nextPayment(loanId): PaymentPreview | null` wraps it for sim-internal callers (AI).
+A `defaulted` loan still gets a preview, but step 3 no longer collects it: callers check `status`.
 
-### 6a. M1 code-review rulings (design corrections; code changes required)
+Because `loan.repay` accrues to date, `outstanding + accruedInterest` no longer closes a loan. Finance
+also exports `payoffAmount(loan, bank, tick): Money`, the smallest repayment that does.
+
+### 6a. M1 code-review rulings (design corrections; implemented)
 
 **R1. Interest accrues to the day whenever principal changes (closes "free credit").** Sections 5
 and 6 accrued only at month end on the balance then outstanding, so principal repaid mid-month paid
@@ -189,13 +192,13 @@ no interest for the days it was outstanding, and a loan drawn at one month end a
 at the next (before that day's `finance` phase) cost nothing, indefinitely. Corrected rule:
 
 ```
-accrueTo(loan, tick):                                   // the ONLY place loan interest is computed
+accrueTo(loan, tick):                                   // `accrueLoanInterest`: the ONLY place loan interest is posted
   days = tick − loan.lastAccrualTick
   if loan.lastAccrualTick === loan.drawnTick: days = max(days, 1)   // minimum charge: one day
   if days <= 0: return
   rate = annualRate + (consecutiveMissed > 0 ? latePenaltySpread : 0)
   interest = interestFor(outstanding, rate, days); if > 0 post interestAccrual(interest); accruedInterest += interest
-  lastAccrualTick = tick
+  lastAccrualTick += days                               // = tick, or drawnTick + 1 after the one-day minimum
 ```
 
 - `loan.repay` validates exactly as before (every rejection, including `insufficient_cash` against
@@ -204,7 +207,9 @@ accrueTo(loan, tick):                                   // the ONLY place loan i
   payment (interest first, then principal) and posts it.
 - Month end (section 6 step 2) calls the same `accrueTo`; step 3 then pays.
 - **Minimum charge:** the first accrual of a loan covers at least one day, so a draw and full repay
-  on the same tick (or the next) costs one day of interest. There is no origination fee in M1.
+  on the same tick (or the next) costs one day of interest. On the draw day that is a prepaid day:
+  `lastAccrualTick` becomes `drawnTick + 1`, so a second repayment that day, or the next accrual, does
+  not charge it again. There is no origination fee in M1.
 - **A loan drawn on a month-end tick** is not touched by that day's `finance` phase (no accrual, no
   payment; `tick > drawnTick` stays). Its first accrual and first instalment are at the next month
   end, for 30 days. A loan drawn mid-month accrues the remaining days at the first month end and
@@ -254,13 +259,14 @@ interface LoanQuote {
 interface FinanceApi {
   loansOf(companyId: CompanyId): readonly DeepReadonly<Loan>[]; // sorted by id
   credit(companyId: CompanyId): DeepReadonly<CreditState> | null;
+  nextPayment(loanId: LoanId): PaymentPreview | null; // section 6, payment preview
   availableCredit(companyId: CompanyId): Money; // largest principal accepted by assessLoan at maxTermMonths (binary search on integers, <= 60 steps)
   quoteLoan(
     companyId: CompanyId,
     principal: Money,
     termMonths: number,
   ): Result<LoanQuote, { code: UnderwritingCode; message: string }>;
-  totalDebt(companyId: CompanyId): Money; // Σ outstanding + Σ accrued (active/defaulted)
+  totalDebt(companyId: CompanyId): Money; // Σ outstanding + Σ accrued (active/defaulted); term loans only, not the overdraft
 }
 ```
 
@@ -289,7 +295,7 @@ moment of use.
 1. Per entity: `Σ outstanding over loans with status !== 'closed' === −balance(2500)` (exact).
 2. Per entity: `Σ accruedInterest + credit.overdraftAccrued === −balance(2100)` (exact).
 3. Per loan: `0 <= outstanding <= principal`; `status === 'closed' ⇒ outstanding === 0 && accruedInterest === 0`;
-   `monthsRemaining <= termMonths`; `annualRate >= 0`.
+   `monthsRemaining <= termMonths`; `annualRate >= 0`; `status !== 'closed' ⇒ lastAccrualTick <= state.tick`.
 4. Credit (invariant 3, ADR-014): `cash < 0 ⇒ overdrawnSince !== null`; `cash >= 0 ⇒ overdrawnSince === null`;
    `cash < −overdraftLimit ⇒ insolventSince !== null`.
 5. Sweep metrics: count of `loan.payment_missed`, `loan.defaulted`, `credit.insolvent` events;
@@ -301,7 +307,9 @@ moment of use.
   the largest principal `quoteLoan` accepts (property over random balance sheets built with real postings).
 - Loan life: draw on day 10, 6-month term → 6 payments, `Σ principal paid === principal`, first
   interest prorated for 20 days, `2500` and `2100` reconcile every tick, `loan.closed` on the last.
-- Early repayment: partial (interest first), full (closes), rejected when `cash < amount`.
+- Early repayment: partial (interest to date first), full (closes), rejected when `cash < amount`.
+- fast-check property: rolling or partly repaying a loan never costs less interest than the days it
+  was outstanding, and total interest is exact per interval of constant principal (section 6a, R1).
 - Missed payment: scripted cash drain → `payment_missed`, penalty rate applied next month,
   `defaulted` after `defaultAfterMissed`; ledger invariants still hold; later repayment clears it.
 - Overdraft: a daily opex fixture drives cash negative → `credit.overdrawn`, daily accrual, month-end

@@ -4,12 +4,14 @@
 import { describe, expect, it } from 'vitest';
 import { ACCOUNTS, allocateMoney } from '../accounting/index.js';
 import { createWorld, type System, type World } from '../engine/index.js';
+import { expectedCaptureFor } from '../economy/index.js';
 import { newFacility } from '../manufacturing/index.js';
 import {
   M1_CONTENT_PACK,
   facilityId,
   facilityTypeId,
   money,
+  productId,
   quantity,
   type Event,
   type Facility,
@@ -24,6 +26,7 @@ import {
   OTHER,
   OWNER,
   SPRINGFIELD,
+  SPRINGFIELD_MARKET,
   STORE_1,
 } from './test-helpers.js';
 import {
@@ -513,5 +516,178 @@ describe('RetailApi service', () => {
       ok: false,
       error: { code: 'not_operating' },
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// M1 review fixes (ops-3, ops-4, ops-6, ops-7, price bound)
+// ---------------------------------------------------------------------------------------------
+
+const STORE_2 = 'st_000002' as typeof STORE_1;
+
+/** Today's `floor(D g(price))`, the most one store can sell (or be asked for) at `price`. */
+function wantAt(world: World, price: number): number {
+  const content = world.scenario.content;
+  return expectedCaptureFor(world.state.economy, content, SPRINGFIELD_MARKET, BREAD, money(price));
+}
+
+describe('unmetToday at the store\u2019s own price (ops-3)', () => {
+  it.each([100, 350])('a sole seller at %i reports its own unserved buyers', (price) => {
+    const world = newWorld();
+    seedStore(world, { stock: 50, price });
+    const sold = of(run(world, 1), 'store.sold')[0];
+    const line = world.state.retail.stores[STORE_1]?.shelves[BREAD];
+    expect(line?.unmetToday).toBe(wantAt(world, price) - 50);
+    expect(sold?.payload.stockout).toBe(true);
+  });
+
+  it('does not double count unserved buyers across stores', () => {
+    const world = newWorld();
+    seedStore(world, { stock: 50 });
+    seedStore(world, { stock: 50, id: STORE_2 });
+    const events = run(world, 1);
+    const stores = world.state.retail.stores;
+    const unmet = [STORE_1, STORE_2].map((id) => stores[id]?.shelves[BREAD]?.unmetToday);
+    const reference = of(events, 'store.sold')[0]?.payload.referencePrice ?? 0;
+    const each = Math.floor(wantAt(world, reference) / 2) - 50;
+    expect(unmet).toEqual([each, each]);
+  });
+});
+
+describe('daily tallies (ops-4)', () => {
+  it('hold only that day\u2019s sale, for several days', () => {
+    const world = newWorld();
+    seedStore(world, { stock: 1000 });
+    for (let day = 0; day < 4; day += 1) {
+      const sold = of(run(world, 1), 'store.sold')[0];
+      const line = world.state.retail.stores[STORE_1]?.shelves[BREAD];
+      expect(line?.soldToday).toBe(sold?.payload.quantity ?? 0);
+      expect(line?.revenueToday).toBe(sold?.payload.revenue ?? 0);
+      expect((line?.unmetToday ?? 0) > 0).toBe(sold?.payload.stockout ?? false);
+      expect(violations(world)).toEqual([]);
+    }
+  });
+});
+
+const CAKE = productId('cake');
+
+function cakeWorld(): World {
+  const bread = M1_CONTENT_PACK.products[BREAD]!;
+  return newWorld({
+    ...scenarioOf(),
+    content: {
+      ...M1_CONTENT_PACK,
+      products: { ...M1_CONTENT_PACK.products, [CAKE]: { ...bread, id: CAKE, name: 'Cake' } },
+    },
+  });
+}
+
+describe('a consumer product the market has no demand line for (ops-6)', () => {
+  it('rejects a price and a restock policy', () => {
+    const world = cakeWorld();
+    seedStore(world, { stock: 0, value: 0 });
+    send(world, {
+      type: 'store.set_price',
+      issuer: OWNER,
+      payload: { storeId: STORE_1, productId: CAKE, price: money(100) },
+    });
+    send(world, {
+      type: 'store.set_restock_policy',
+      issuer: OWNER,
+      payload: {
+        storeId: STORE_1,
+        productId: CAKE,
+        sourceFacilityId: null,
+        targetStock: quantity(10),
+      },
+    });
+    expect(rejections(run(world, 1))).toEqual(['no_market_demand', 'no_market_demand']);
+    expect(world.state.retail.stores[STORE_1]?.shelves[CAKE]).toBeUndefined();
+  });
+
+  it('does not offer stock of it (a line from an earlier save)', () => {
+    const world = cakeWorld();
+    seedStore(world, { stock: 10, product: CAKE });
+    const events = run(world, 2);
+    expect(of(events, 'store.sold')).toHaveLength(0);
+    expect(world.state.retail.stores[STORE_1]?.shelves[CAKE]?.lot.quantity).toBe(10);
+  });
+});
+
+describe('price bound', () => {
+  const max = Math.floor(
+    Number.MAX_SAFE_INTEGER / M1_CONTENT_PACK.storeFormats[GROCERY]!.shelfCapacity,
+  );
+
+  it('rejects a price whose product with the shelf capacity would overflow Money', () => {
+    const world = newWorld();
+    seedStore(world, { stock: 10 });
+    const set = (price: number) => {
+      send(world, {
+        type: 'store.set_price',
+        issuer: OWNER,
+        payload: { storeId: STORE_1, productId: BREAD, price: money(price) },
+      });
+    };
+    set(max);
+    set(max + 1);
+    expect(rejections(run(world, 1))).toEqual(['invalid_price']);
+    expect(world.state.retail.stores[STORE_1]?.shelves[BREAD]?.price).toBe(max);
+  });
+});
+
+describe('ids inherited from Object.prototype (ops-7)', () => {
+  it('are unknown ids, not crashes or purchases', () => {
+    const world = newWorld();
+    seedStore(world, { stock: 0, value: 0 });
+    const bad = 'constructor' as never;
+    const build = (storeFormatId: typeof GROCERY, cityId: typeof SPRINGFIELD) => {
+      send(world, {
+        type: 'store.build',
+        issuer: OWNER,
+        payload: { companyId: OWNER, storeFormatId, cityId },
+      });
+    };
+    build(bad, SPRINGFIELD);
+    build(GROCERY, bad);
+    send(world, {
+      type: 'store.set_price',
+      issuer: OWNER,
+      payload: { storeId: STORE_1, productId: bad, price: null },
+    });
+    send(world, {
+      type: 'store.set_restock_policy',
+      issuer: OWNER,
+      payload: {
+        storeId: STORE_1,
+        productId: bad,
+        sourceFacilityId: null,
+        targetStock: quantity(1),
+      },
+    });
+    expect(rejections(run(world, 1))).toEqual([
+      'unknown_store_format',
+      'unknown_city',
+      'unknown_product',
+      'unknown_product',
+    ]);
+  });
+
+  it('are unknown to the service reads', () => {
+    const { world, api } = worldWithApi();
+    seedStore(world, { stock: 10 });
+    run(world, 1);
+    const bad = 'constructor' as never;
+    expect(api().store(bad)).toBeNull();
+    expect(api().shelfQuantity(bad, BREAD)).toBe(0);
+    expect(api().shelfQuantity(STORE_1, bad)).toBe(0);
+    for (const [store, product, code] of [
+      [bad, BREAD, 'unknown_store'],
+      [STORE_1, bad, 'no_shelf_line'],
+    ] as const) {
+      expect(
+        api().receive(store, product, quantity(1), money(1), { kind: 'facility', id: 'x' }),
+      ).toMatchObject({ ok: false, error: { code } });
+    }
   });
 });

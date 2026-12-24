@@ -2,6 +2,7 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { ACCOUNTS, checkLedgerInvariants, getBalance } from '../accounting/index.js';
+import { calendarFromTick } from '../engine/index.js';
 import {
   EMPTY_CONTENT_PACK,
   M1_CONTENT_PACK,
@@ -14,7 +15,7 @@ import {
 } from '../schema/index.js';
 import { checkFinanceInvariants } from './invariants.js';
 import { createFinanceState, repayLoan, requestLoan, runFinanceDay } from './loans.js';
-import { interestFor } from './schedule.js';
+import { interestFor, payoffAmount, previewNextPayment } from './schedule.js';
 import {
   BANK,
   PLAYER,
@@ -47,6 +48,14 @@ function borrow(
   });
   if (!r.ok) throw new Error(r.error.code);
   return r.value;
+}
+
+function repay(env: LedgerTestEnv, slice: FinanceState, loan: Loan, amount: number): void {
+  const r = repayLoan(slice, env, M1_CONTENT_PACK, PLAYER, {
+    loanId: loan.id,
+    amount: money(amount),
+  });
+  if (!r.ok) throw new Error(r.error.code);
 }
 
 /** Runs `runFinanceDay` for ticks `from..to` inclusive, applying `before(tick)` first each day. */
@@ -169,7 +178,10 @@ describe('repayLoan', () => {
     const { env, slice } = setup(1_000_000);
     const loan = borrow(env, slice, 500_000, 6);
     const code = (issuer: typeof PLAYER, id: string, amount: number): string => {
-      const r = repayLoan(slice, env, issuer, { loanId: loanId(id), amount: money(amount) });
+      const r = repayLoan(slice, env, M1_CONTENT_PACK, issuer, {
+        loanId: loanId(id),
+        amount: money(amount),
+      });
       return r.ok ? 'ok' : r.error.code;
     };
     expect(code(PLAYER, 'ln_999999', 1)).toBe('unknown_loan');
@@ -179,7 +191,11 @@ describe('repayLoan', () => {
     expect(code(PLAYER, loan.id, 1_500_001)).toBe('insufficient_cash');
     expect(code(PLAYER, loan.id, 1_500_000)).toBe('ok'); // closes (excess not taken)
     expect(code(PLAYER, loan.id, 1)).toBe('loan_not_active');
-    expect(getBalance(env.ledger, PLAYER, ACCOUNTS.CASH)).toBe(1_000_000);
+    // The rejected attempts posted nothing; closing on the draw day cost the one-day minimum.
+    const oneDay = interestFor(money(500_000), 0.06, 1);
+    expect(oneDay).toBe(83);
+    expect(getBalance(env.ledger, PLAYER, ACCOUNTS.CASH)).toBe(1_000_000 - oneDay);
+    expect(getBalance(env.ledger, PLAYER, ACCOUNTS.INTEREST_EXPENSE)).toBe(oneDay);
   });
 
   it('partial repayment pays accrued interest first; full repayment closes; later instalments shrink', () => {
@@ -194,15 +210,17 @@ describe('repayLoan', () => {
     moveCash(env, PLAYER, 80_000_000);
     runDays(env, slice, 30, 30);
     env.events.length = 0;
+    // The day since the month end is charged too, at the late rate, before the payment is split.
+    const owedInterest = accrued + interestFor(money(12_000_000), 0.11, 1);
 
-    const part = repayLoan(slice, env, PLAYER, {
+    const part = repayLoan(slice, env, M1_CONTENT_PACK, PLAYER, {
       loanId: loan.id,
-      amount: money(accrued + 1_000_000),
+      amount: money(owedInterest + 1_000_000),
     });
     expect(part.ok).toBe(true);
     expect(env.events[0]).toEqual({
       type: 'loan.repaid',
-      payload: { loanId: loan.id, principal: 1_000_000, interest: accrued },
+      payload: { loanId: loan.id, principal: 1_000_000, interest: owedInterest },
     });
     expect(slice.loans[loan.id]).toMatchObject({ outstanding: 11_000_000, accruedInterest: 0 });
     expect(checkFinanceInvariants({ finance: slice, accounting: env.ledger })).toEqual([]);
@@ -211,7 +229,10 @@ describe('repayLoan', () => {
     runDays(env, slice, 31, 59);
     expect(ofType(env.events, 'loan.payment')[0]?.payload.principal).toBe(916_667);
 
-    const full = repayLoan(slice, env, PLAYER, { loanId: loan.id, amount: money(50_000_000) });
+    const full = repayLoan(slice, env, M1_CONTENT_PACK, PLAYER, {
+      loanId: loan.id,
+      amount: money(50_000_000),
+    });
     expect(full.ok).toBe(true);
     expect(slice.loans[loan.id]?.status).toBe('closed');
     expect(ofType(env.events, 'loan.closed')).toHaveLength(1);
@@ -237,7 +258,7 @@ describe('repayLoan', () => {
           for (let t = 0; t <= 400; t++) {
             env.tick = t;
             for (const a of byTick.get(t) ?? []) {
-              repayLoan(slice, env, PLAYER, { loanId: loan.id, amount: money(a) });
+              repayLoan(slice, env, M1_CONTENT_PACK, PLAYER, { loanId: loan.id, amount: money(a) });
             }
             runFinanceDay(slice, env, M1_CONTENT_PACK, [PLAYER, RIVAL], isMonthEnd(t));
             const l = slice.loans[loan.id];
@@ -254,6 +275,219 @@ describe('repayLoan', () => {
       ),
       { numRuns: 60 },
     );
+  });
+});
+
+describe('loan.repay accrues to date (finance.md 6a, R1)', () => {
+  const interestExpense = (env: LedgerTestEnv): number =>
+    getBalance(env.ledger, PLAYER, ACCOUNTS.INTEREST_EXPENSE);
+
+  it('principal repaid mid-month pays for the days it was outstanding, on the old principal', () => {
+    const { env, slice } = setup();
+    const loan = borrow(env, slice, 18_000_000, 12);
+    runDays(env, slice, 0, 19);
+    env.tick = 20;
+    repay(env, slice, loan, 17_000_000);
+    const first = interestFor(money(18_000_000), loan.annualRate, 20);
+    expect(first).toBe(60_000);
+    expect(loan).toMatchObject({ outstanding: 1_060_000, accruedInterest: 0, lastAccrualTick: 20 });
+    expect(interestExpense(env)).toBe(first);
+    // A second repayment on the same tick is not charged again.
+    repay(env, slice, loan, 60_000);
+    expect(interestExpense(env)).toBe(first);
+    // Month end charges only the remaining nine days, on what is left.
+    runDays(env, slice, 20, 29);
+    expect(interestExpense(env)).toBe(first + interestFor(money(1_000_000), loan.annualRate, 9));
+  });
+
+  it('repaying on the draw day costs one day once, and that day is not charged again', () => {
+    const { env, slice } = setup();
+    env.tick = 29; // a month end: the finance phase leaves the new loan alone that day
+    const loan = borrow(env, slice, 12_000_000, 12);
+    const day = interestFor(money(12_000_000), loan.annualRate, 1);
+    repay(env, slice, loan, day);
+    repay(env, slice, loan, 6_000_000);
+    expect(interestExpense(env)).toBe(day);
+    expect(loan.outstanding).toBe(6_000_000);
+    runDays(env, slice, 29, 59);
+    expect(interestExpense(env)).toBe(day + interestFor(money(6_000_000), loan.annualRate, 29));
+    expect(ofType(env.events, 'loan.payment')).toHaveLength(1);
+  });
+
+  it('rolling 18M every month end for a year costs twelve months of interest', () => {
+    const { env, slice } = setup();
+    env.tick = 29;
+    let loan = borrow(env, slice, 18_000_000, 60);
+    const month = interestFor(money(18_000_000), loan.annualRate, 30);
+    runDays(env, slice, 29, 29 + 12 * 30, (t) => {
+      if (t === 29 || !isMonthEnd(t)) return;
+      repay(env, slice, loan, payoffAmount(loan, BANK, t));
+      expect(loan.status).toBe('closed');
+      loan = borrow(env, slice, 18_000_000, 60);
+    });
+    expect(interestExpense(env)).toBe(12 * month);
+  });
+
+  it('a rejected repayment accrues and posts nothing', () => {
+    const { env, slice } = setup();
+    const loan = borrow(env, slice, 12_000_000, 12);
+    env.tick = 15;
+    const before = JSON.stringify([slice, env.ledger]);
+    const r = repayLoan(slice, env, M1_CONTENT_PACK, PLAYER, {
+      loanId: loan.id,
+      amount: money(62_000_001),
+    });
+    expect(r.ok ? null : r.error.code).toBe('insufficient_cash');
+    expect(JSON.stringify([slice, env.ledger])).toBe(before);
+  });
+
+  /**
+   * An independent count of what the borrower owes for time: every day a loan is outstanding costs
+   * `principal × rate / 360`, whatever the borrower does on that day. Checked two ways: exactly
+   * against interest per interval of constant principal, and against the raw day count, where each
+   * interval may round by at most half a unit.
+   */
+  it('property: rolling or partly repaying never costs less than the days outstanding', () => {
+    const actionArb = fc.record({
+      gap: fc.integer({ min: 0, max: 35 }),
+      kind: fc.constantFrom('part' as const, 'payoff' as const, 'roll' as const),
+      share: fc.double({ min: 0, max: 1, noNaN: true }),
+    });
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 100_000, max: 20_000_000 }),
+        fc.integer({ min: 6, max: 60 }),
+        fc.integer({ min: 0, max: 59 }),
+        fc.array(actionArb, { minLength: 1, maxLength: 20 }),
+        (principal, term, start, actions) => {
+          const { env, slice } = setup(400_000_000);
+          env.tick = start;
+          let loan = borrow(env, slice, principal, term);
+          let since = start; // first day not yet charged
+          let exact = 0;
+          let rawDays = 0;
+          let intervals = 0;
+          /** Closes the interval of constant principal that ends now. */
+          const charge = (): void => {
+            const days = Math.max(env.tick - since, since === loan.drawnTick ? 1 : 0);
+            if (days <= 0) return;
+            exact += interestFor(loan.outstanding, loan.annualRate, days);
+            rawDays += (loan.outstanding * loan.annualRate * days) / 360;
+            intervals += 1;
+            since += days;
+          };
+          const act = (a: { kind: 'part' | 'payoff' | 'roll'; share: number }): void => {
+            if (loan.status !== 'closed') {
+              charge();
+              const owed = payoffAmount(loan, BANK, env.tick);
+              repay(env, slice, loan, a.kind === 'part' ? Math.ceil(owed * a.share) || 1 : owed);
+              if (a.kind !== 'part') expect(loan.status).toBe('closed');
+            }
+            if (a.kind === 'roll') {
+              loan = borrow(env, slice, principal, term);
+              since = env.tick;
+            }
+          };
+          const due = new Map<number, typeof actions>();
+          let at = start;
+          for (const a of actions) {
+            at += a.gap;
+            due.set(at, [...(due.get(at) ?? []), a]);
+          }
+          for (let t = start; t <= at + 30; t++) {
+            env.tick = t;
+            for (const a of due.get(t) ?? []) act(a);
+            if (isMonthEnd(t) && loan.status !== 'closed' && t > loan.drawnTick) charge();
+            runFinanceDay(slice, env, M1_CONTENT_PACK, [PLAYER, RIVAL], isMonthEnd(t));
+          }
+          expect(interestExpense(env)).toBe(exact);
+          expect(interestExpense(env)).toBeGreaterThanOrEqual(rawDays - intervals / 2 - 1e-3);
+          expect(
+            checkFinanceInvariants(
+              { finance: slice, accounting: env.ledger, tick: env.tick + 1 },
+              M1_CONTENT_PACK,
+            ),
+          ).toEqual([]);
+          expect(checkLedgerInvariants(env.ledger)).toEqual([]);
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+});
+
+it('checkFinanceInvariants flags an open loan accrued past the current tick', () => {
+  const { env, slice } = setup();
+  const loan = borrow(env, slice, 12_000_000, 12);
+  loan.lastAccrualTick = 5;
+  const at = (tick: number) =>
+    checkFinanceInvariants({ finance: slice, accounting: env.ledger, tick }).map((v) => v.code);
+  expect(at(5)).toEqual([]);
+  expect(at(4)).toEqual(['loan.invalid']);
+});
+
+describe('previewNextPayment', () => {
+  it('is what the finance phase then collects, for any draw day, prepayment and day asked', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 59 }),
+        fc.integer({ min: 0, max: 40 }),
+        fc.integer({ min: 0, max: 5_000_000 }),
+        (drawn, wait, prepaid) => {
+          const { env, slice } = setup();
+          env.tick = drawn;
+          const loan = borrow(env, slice, 12_000_000, 12);
+          if (prepaid > 0) repay(env, slice, loan, prepaid);
+          for (let t = drawn; t < drawn + wait; t++) {
+            env.tick = t;
+            runFinanceDay(slice, env, M1_CONTENT_PACK, [PLAYER], isMonthEnd(t));
+          }
+          const now = drawn + wait; // state.tick: the next tick to run
+          const preview = previewNextPayment(loan, BANK, now);
+          if (preview === null) throw new Error('no preview for an open loan');
+          expect(calendarFromTick(preview.dueTick, 2000).isMonthEnd).toBe(true);
+          expect(preview.dueTick).toBeGreaterThan(drawn);
+          expect(preview.dueTick - now).toBeLessThanOrEqual(wait === 0 ? 30 : 29);
+          env.events.length = 0;
+          for (let t = now; t <= preview.dueTick; t++) {
+            env.tick = t;
+            runFinanceDay(slice, env, M1_CONTENT_PACK, [PLAYER], isMonthEnd(t));
+          }
+          const paid = ofType(env.events, 'loan.payment');
+          expect(paid).toHaveLength(1);
+          expect(paid[0]?.payload.principal).toBe(preview.principal);
+          expect(paid[0]?.payload.interest).toBe(
+            preview.interestAccrued + preview.interestProjected,
+          );
+          expect(preview.total).toBe(
+            preview.principal + preview.interestAccrued + preview.interestProjected,
+          );
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
+  it('includes the late penalty and carried interest, and is null once closed', () => {
+    const { env, slice } = setup();
+    const loan = borrow(env, slice, 12_000_000, 12);
+    moveCash(env, PLAYER, -(62_000_000 + BANK.overdraftLimit - 1));
+    runDays(env, slice, 1, 29);
+    expect(previewNextPayment(loan, BANK, 30)).toEqual({
+      loanId: loan.id,
+      dueTick: 59,
+      principal: 1_000_000,
+      interestAccrued: 58_000,
+      interestProjected: 110_000, // 30 days at 6% + 5%
+      total: 1_168_000,
+      monthsRemaining: 12,
+    });
+    moveCash(env, PLAYER, 200_000_000);
+    env.tick = 30;
+    repay(env, slice, loan, payoffAmount(loan, BANK, 30));
+    expect(loan.status).toBe('closed');
+    expect(previewNextPayment(loan, BANK, 31)).toBeNull();
+    expect(payoffAmount(loan, BANK, 31)).toBe(0);
   });
 });
 
@@ -297,9 +531,11 @@ describe('missed payments and default', () => {
     moveCash(env, PLAYER, 200_000_000);
     runDays(env, slice, 120, 120);
     expect(ofType(env.events, 'credit.restored')).toHaveLength(1);
-    const owed =
-      (slice.loans[loan.id]?.outstanding ?? 0) + (slice.loans[loan.id]?.accruedInterest ?? 0);
-    const r = repayLoan(slice, env, PLAYER, { loanId: loan.id, amount: money(owed) });
+    const owed = payoffAmount(loan, BANK, env.tick);
+    const r = repayLoan(slice, env, M1_CONTENT_PACK, PLAYER, {
+      loanId: loan.id,
+      amount: money(owed),
+    });
     expect(r.ok).toBe(true);
     expect(slice.loans[loan.id]?.status).toBe('closed');
     expect(

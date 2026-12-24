@@ -6,6 +6,7 @@
 import { allocateMoney } from '../accounting/index.js';
 import type { DeepReadonly } from '../engine/index.js';
 import {
+  InvariantError,
   ZERO_MONEY,
   ZERO_QUANTITY,
   addMoney,
@@ -28,6 +29,14 @@ export type ManufacturingContent = DeepReadonly<
   Pick<ContentPack, 'products' | 'recipes' | 'facilityTypes' | 'cities'>
 >;
 
+/**
+ * `record[key]` for an id that comes from outside (a command or a caller): only own properties
+ * count, so ids such as `constructor` do not find what every object inherits.
+ */
+export function ownEntry<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Previews (UI; player-flow.md: domain barrels expose pure preview helpers)
 // ---------------------------------------------------------------------------------------------
@@ -49,7 +58,7 @@ export function previewBuild(
   content: Pick<ManufacturingContent, 'facilityTypes'>,
   typeId: FacilityTypeId,
 ): BuildPreview | null {
-  const type = content.facilityTypes[typeId];
+  const type = ownEntry(content.facilityTypes, typeId);
   if (type === undefined) return null;
   return {
     facilityTypeId: typeId,
@@ -72,7 +81,7 @@ export function previewBuildCost(
   content: Pick<ManufacturingContent, 'facilityTypes'>,
   typeId: FacilityTypeId,
 ): Money | null {
-  return content.facilityTypes[typeId]?.buildCost ?? null;
+  return ownEntry(content.facilityTypes, typeId)?.buildCost ?? null;
 }
 
 /** Tick at which a facility ordered at `orderedTick` finishes construction. */
@@ -173,15 +182,30 @@ export function primaryOutput(recipe: DeepReadonly<Recipe>): {
 } {
   const line = recipe.outputs[0];
   if (line === undefined) {
-    throw new Error(`recipe ${recipe.id} has no outputs`); // content validation forbids this
+    // Content validation forbids this.
+    throw new InvariantError(
+      'manufacturing.recipe_no_outputs',
+      `recipe ${recipe.id} has no outputs`,
+      { recipeId: recipe.id },
+    );
   }
   return line;
 }
 
+/** Units of each output product one batch yields, in recipe line order (by-products included). */
+export function outputsPerBatch(recipe: DeepReadonly<Recipe>): Map<ProductId, number> {
+  primaryOutput(recipe); // a recipe without outputs is an impossible state
+  const perBatch = new Map<ProductId, number>();
+  for (const line of recipe.outputs) {
+    perBatch.set(line.product, (perBatch.get(line.product) ?? 0) + line.quantity);
+  }
+  return perBatch;
+}
+
 /**
- * Units of `productId` already committed by work in progress: `Σ batches x primaryOutQty` over the
- * wip batches whose recipe's primary output is `productId`. Each batch counts at its own recipe's
- * quantity, so a recipe change mid-flight is accounted for.
+ * Units of `productId` already committed by work in progress, over every output line of every wip
+ * batch. Each batch counts at its own recipe's quantity, so a recipe change mid-flight is
+ * accounted for.
  */
 export function pendingOutput(
   wip: readonly DeepReadonly<Facility['wip'][number]>[],
@@ -192,13 +216,12 @@ export function pendingOutput(
   for (const batch of wip) {
     const recipe = recipes[batch.recipeId];
     if (recipe === undefined) continue;
-    const out = primaryOutput(recipe);
-    if (out.product === productId) total += batch.batches * out.quantity;
+    total += batch.batches * (outputsPerBatch(recipe).get(productId) ?? 0);
   }
   return total;
 }
 
-/** Batches of a recipe whose primary output still fits in `storageCapacity` (never negative). */
+/** Batches whose output of one product still fits in `storageCapacity` (never negative). */
 export function batchesThatFit(
   storageCapacity: number,
   onHand: number,

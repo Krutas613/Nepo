@@ -3,7 +3,7 @@
  * (docs/design/finance.md, ADR-014). Owned by the `finance` agent.
  *
  * Other systems and the UI use `services.get(FINANCE_SERVICE)` (read-only). The pure helpers
- * (`assessLoan`, `previewLoan`, `availableCreditFor`, schedule math) serve UI previews and tests;
+ * (`assessLoan`, `previewLoan`, `availableCreditFor`, `previewNextPayment`, `payoffAmount`, schedule math) serve UI previews and tests;
  * `checkFinanceInvariants` is for sim-tests.
  */
 export { financeSystem } from './system.js';
@@ -20,6 +20,7 @@ export {
   assessLoan,
   availableCreditFor,
   bankOf,
+  effectiveDebt,
   previewLoan,
   type LoanQuote,
   type ReadonlyBank,
@@ -30,12 +31,17 @@ export {
 } from './underwriting.js';
 export {
   RATE_GRID,
+  accrualDays,
   amortisationSchedule,
   interestFor,
   overdraftInterest,
+  payoffAmount,
+  previewNextPayment,
   principalDue,
   roundRate,
   splitRepayment,
+  unaccruedInterest,
+  type PaymentPreview,
   type RepaymentSplit,
 } from './schedule.js';
 export {

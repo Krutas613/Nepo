@@ -3,18 +3,21 @@ import {
   DAYS_PER_YEAR,
   createWorld,
   hashState,
+  restore,
+  snapshot,
   step,
   type AnySystem,
   type World,
 } from '@nepo/sim/engine';
 import { InvariantError, type Scenario } from '@nepo/sim/schema';
 import { GoodsTracker } from './goods.js';
+import { LedgerTally } from './ledger-tally.js';
 import {
   compareHashSequences,
+  hashStabilityId,
   isFirstTickAfterYearEnd,
   runInvariants,
   skippedInvariants,
-  snapshotEquivalence,
   type InvariantContext,
   type Violation,
 } from './invariants.js';
@@ -34,7 +37,10 @@ export interface SweepOptions {
   checkSliceOwnership?: boolean;
   /** Run each seed a second time and compare hash sequences. Default true. */
   repeat?: boolean;
-  /** Check snapshot/restore equivalence at the midpoint. Default true. */
+  /**
+   * Check snapshot/restore equivalence: restore the first run's midpoint and compare at the hashed
+   * ticks and at the end. Default true.
+   */
   snapshotCheck?: boolean;
 }
 
@@ -66,6 +72,8 @@ interface Pass {
   skipped: { invariant: string; reason: string }[];
   yearEndChecks: number;
   metrics: MetricsCollector;
+  /** JSON text of the snapshot taken after `snapshotAt` ticks. */
+  midpoint: string | null;
 }
 
 function stepWith(world: World, opts: SweepOptions): void {
@@ -85,12 +93,15 @@ function onePass(
   opts: SweepOptions,
   withInvariants: boolean,
   hashEvery: number,
+  snapshotAt: number | null = null,
 ): Pass {
   const world = createWorld({ seed, scenario: opts.scenario, systems: opts.systems });
   const hashes: string[] = [];
   const violations: Violation[] = [];
   let skipped: { invariant: string; reason: string }[] = skippedInvariants();
   const goods = new GoodsTracker();
+  const ledger = new LedgerTally();
+  let midpoint: string | null = null;
   const metrics = new MetricsCollector();
   let yearEndChecks = 0;
   const after = (): void => {
@@ -102,9 +113,10 @@ function onePass(
     if (report !== null) hashes.push(report.hash ?? 'non-finite');
     if (!withInvariants) return;
     goods.observe(world);
+    ledger.observe(world);
     metrics.observe(world);
     if (isFirstTickAfterYearEnd(world)) yearEndChecks++;
-    const ctx: InvariantContext = { seed, goods };
+    const ctx: InvariantContext = { seed, goods, ledger };
     if (report !== null) ctx.nonFinite = report.nonFinite;
     const run = runInvariants(world, ctx);
     violations.push(...run.violations);
@@ -119,19 +131,67 @@ function onePass(
       break;
     }
     after();
+    if (world.state.tick === snapshotAt) {
+      try {
+        midpoint = JSON.stringify(snapshot(world));
+      } catch (error) {
+        violations.push(thrown(seed, world.state.tick, 'snapshot', error));
+      }
+    }
   }
-  return { world, hashes, violations, skipped, yearEndChecks, metrics };
+  return { world, hashes, violations, skipped, yearEndChecks, metrics, midpoint };
 }
 
 function finalHashOf(world: World): string {
   return hashState(world.state, { collectNonFinite: true }).hash ?? 'non-finite';
 }
 
+/**
+ * Restores the first run's midpoint snapshot and steps it to the end, comparing with the first run
+ * at every hashed tick and at the final tick.
+ */
+function restoredRun(seed: number, ticks: number, opts: SweepOptions, first: Pass): Violation[] {
+  const hashEvery = opts.hashEvery ?? 1;
+  const diverged = (tick: number, got: string, want: string): Violation => ({
+    invariant: hashStabilityId,
+    seed,
+    tick,
+    detail: `snapshot-restore: hash ${got} !== ${want} of the uninterrupted run`,
+  });
+  if (first.midpoint === null) return [];
+  let tick = 0;
+  try {
+    const world = restore(JSON.parse(first.midpoint) as unknown, opts.systems);
+    for (tick = world.state.tick; tick < ticks; tick = world.state.tick) {
+      stepWith(world, opts);
+      const at = world.state.tick;
+      if (hashEvery > 0 && at % hashEvery === 0) {
+        const got = finalHashOf(world);
+        const want = first.hashes[at / hashEvery] ?? 'missing';
+        if (got !== want) return [diverged(at, got, want)];
+      }
+    }
+    const got = finalHashOf(world);
+    const want = finalHashOf(first.world);
+    return got === want ? [] : [diverged(ticks, got, want)];
+  } catch (error) {
+    return [thrown(seed, tick, 'snapshot-restore', error)];
+  }
+}
+
 export function runSeed(seed: number, opts: SweepOptions): SeedResult {
   const t0 = performance.now();
   const ticks = Math.round(opts.years * DAYS_PER_YEAR);
   const hashEvery = opts.hashEvery ?? 1;
-  const first = onePass(seed, ticks, opts, true, hashEvery);
+  // A run that simulates nothing, or never hashes by accident, must not be able to pass.
+  if (!Number.isSafeInteger(ticks) || ticks < 1) {
+    throw new RangeError(`years ${String(opts.years)} is not at least one tick`);
+  }
+  if (!Number.isSafeInteger(hashEvery) || hashEvery < 0) {
+    throw new RangeError(`hashEvery ${String(hashEvery)} must be an integer >= 0`);
+  }
+  const snapshotAt = (opts.snapshotCheck ?? true) ? Math.floor(ticks / 2) : null;
+  const first = onePass(seed, ticks, opts, true, hashEvery, snapshotAt);
   const violations = [...first.violations];
   const finalHash = finalHashOf(first.world);
   // A world whose step threw cannot be repeated or snapshotted meaningfully.
@@ -143,33 +203,14 @@ export function runSeed(seed: number, opts: SweepOptions): SeedResult {
     const h2 = finalHashOf(second.world);
     if (h2 !== finalHash) {
       violations.push({
-        invariant: '6-hash-stability',
+        invariant: hashStabilityId,
         seed,
         tick: ticks,
         detail: `repeat-run final hash ${h2} !== ${finalHash}`,
       });
     }
   }
-  if ((opts.snapshotCheck ?? true) && completed) {
-    const mid = Math.floor(ticks / 2);
-    const w = createWorld({ seed, scenario: opts.scenario, systems: opts.systems });
-    try {
-      for (let i = 0; i < mid; i++) stepWith(w, opts);
-      violations.push(
-        ...snapshotEquivalence(
-          w,
-          opts.systems,
-          ticks - mid,
-          (x) => {
-            stepWith(x, opts);
-          },
-          seed,
-        ),
-      );
-    } catch (error) {
-      violations.push(thrown(seed, w.state.tick, 'snapshot-restore', error));
-    }
-  }
+  if (completed) violations.push(...restoredRun(seed, ticks, opts, first));
   return {
     seed,
     ticks,
@@ -184,6 +225,7 @@ export function runSeed(seed: number, opts: SweepOptions): SeedResult {
 }
 
 export function runSweep(opts: SweepOptions): SweepResult {
+  if (opts.seeds.length === 0) throw new RangeError('a sweep needs at least one seed');
   const results = opts.seeds.map((s) => runSeed(s, opts));
   return {
     scenario: opts.name ?? opts.scenario.id,

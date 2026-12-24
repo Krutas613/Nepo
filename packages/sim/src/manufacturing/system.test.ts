@@ -23,6 +23,7 @@ import {
   WorldStateSchema,
   facilityId,
   money,
+  productId,
   quantity,
   type Event,
   type RetailState,
@@ -199,6 +200,11 @@ describe('manufacturing on the real engine', () => {
           api.withdraw(PLAYER, FAC, BREAD, quantity(999_999), ACCOUNTS.INVENTORY_MERCHANDISE),
         );
         calls.push(api.withdraw(PLAYER, FAC, BREAD, quantity(150), ACCOUNTS.INVENTORY_MERCHANDISE));
+        const inherited = productId('constructor');
+        calls.push(
+          api.withdraw(PLAYER, FAC, inherited, quantity(1), ACCOUNTS.INVENTORY_MERCHANDISE),
+        );
+        expect(api.availableOutput(FAC, inherited)).toBe(0);
       }
       if (ctx.tick === 30) {
         const have = api.availableOutput(FAC, BREAD);
@@ -219,6 +225,7 @@ describe('manufacturing on the real engine', () => {
       'invalid_quantity',
       'insufficient',
       'ok',
+      'unknown_product',
       'ok',
     ]);
 

@@ -17,6 +17,7 @@ import {
   productionComplete,
   productionStart,
 } from '../accounting/index.js';
+import type { DeepReadonly } from '../engine/index.js';
 import {
   InvariantError,
   ZERO_MONEY,
@@ -30,6 +31,7 @@ import {
   type Money,
   type ProductId,
   type Quantity,
+  type Recipe,
   type StarvedReason,
   type WipBatch,
 } from '../schema/index.js';
@@ -37,8 +39,8 @@ import {
   advanceConstruction,
   batchesThatFit,
   nextDepreciationCharge,
+  outputsPerBatch,
   pendingOutput,
-  primaryOutput,
   wipBatchCount,
   type ManufacturingContent,
 } from './facility.js';
@@ -71,12 +73,6 @@ const SOURCE = 'manufacturing' as const;
 /** The reference attached to every posting a facility makes. */
 function refOf(facility: Facility): { kind: string; id: string } {
   return { kind: 'facility', id: facility.id };
-}
-
-/** Largest whole number of `unitPrice`-priced units affordable with `cash`; 0 when cash <= 0. */
-export function affordableUnits(cash: Money, unitPrice: Money): number {
-  if (cash <= 0 || unitPrice <= 0) return 0;
-  return Math.floor(cash / unitPrice);
 }
 
 /**
@@ -136,6 +132,48 @@ export function completeWip(facility: Facility, env: ProductionEnv): void {
   }
 }
 
+/** Cash that starting `batches` batches takes now: the missing inputs plus direct labour. */
+function cashToStart(
+  facility: Facility,
+  recipe: DeepReadonly<Recipe>,
+  batches: number,
+  env: ProductionEnv,
+): Money {
+  let total = mulMoney(recipe.laborCostPerBatch, batches);
+  for (const line of recipe.inputs) {
+    const need = batches * line.quantity - (facility.inputs[line.product]?.quantity ?? 0);
+    if (need > 0) total = addMoney(total, env.quoteRaw(line.product, quantity(need)).total);
+  }
+  return total;
+}
+
+/**
+ * The most batches, up to `want`, whose missing inputs AND labour the company can pay for
+ * (discretionary spend, ADR-014). Batches that cost nothing are always affordable.
+ */
+function affordableBatches(
+  facility: Facility,
+  recipe: DeepReadonly<Recipe>,
+  want: number,
+  env: ProductionEnv,
+): number {
+  const cash = env.cash(facility.ownerId);
+  const fits = (batches: number): boolean => {
+    const cost = cashToStart(facility, recipe, batches, env);
+    return cost === 0 || canSpend(SPEND_CLASS.inventoryPurchase, cash, cost);
+  };
+  if (fits(want)) return want;
+  // The cost never falls as the count rises, so bisect; `low` is always affordable.
+  let low = 0;
+  let high = want - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (fits(mid)) low = mid;
+    else high = mid - 1;
+  }
+  return low;
+}
+
 /**
  * Steps 3 and 4: plans and starts batches, buying inputs just in time. Sets `starvedReason` and
  * emits `production.starved` when fewer batches start than `targetBatches`.
@@ -158,64 +196,51 @@ export function startBatches(
 
   if (target === 0) reason = 'off';
 
-  // Capacity: batches in progress occupy slots.
-  const free = Math.max(0, capacity - wipBatchCount(facility.wip));
-  if (free < want) {
-    want = free;
-    reason = 'capacity';
+  // Capacity: batches in progress occupy slots. Those are the plant's own starts (the target is
+  // clamped to capacity), so this limit is not a starvation and sets no reason.
+  want = Math.min(want, Math.max(0, capacity - wipBatchCount(facility.wip)));
+
+  // Storage: for every output, finished stock plus everything already in the pipeline must fit.
+  for (const [product, perBatch] of outputsPerBatch(recipe)) {
+    const fits = batchesThatFit(
+      storageCapacity,
+      facility.outputs[product]?.quantity ?? 0,
+      pendingOutput(facility.wip, env.content.recipes, product),
+      perBatch,
+    );
+    if (fits < want) {
+      want = fits;
+      reason = 'storage_full';
+    }
   }
 
-  // Storage: finished stock plus everything already in the pipeline must fit.
-  const out = primaryOutput(recipe);
-  const onHand = facility.outputs[out.product]?.quantity ?? 0;
-  const fits = batchesThatFit(
-    storageCapacity,
-    onHand,
-    pendingOutput(facility.wip, env.content.recipes, out.product),
-    out.quantity,
-  );
-  if (fits < want) {
-    want = fits;
-    reason = 'storage_full';
+  // Cash: decided before buying, so inputs are never bought for a batch whose labour is unpayable.
+  if (want > 0) {
+    const affordable = affordableBatches(facility, recipe, want, env);
+    if (affordable < want) {
+      want = affordable;
+      reason = 'no_cash';
+    }
   }
 
-  // Inputs, bought just in time for `want` batches (cash-limited, ADR-014 discretionary).
+  // Inputs, bought just in time for `want` batches.
   for (const line of recipe.inputs) {
     const lot = lotFor(facility.inputs, line.product);
     const need = want * line.quantity - lot.quantity;
     if (need > 0) {
-      const cash = env.cash(facility.ownerId);
-      const quote = env.quoteRaw(line.product, quantity(need));
-      let buyQty = need;
-      if (!canSpend(SPEND_CLASS.inventoryPurchase, cash, quote.total)) {
-        buyQty = affordableUnits(cash, quote.unitPrice);
-        reason = 'no_cash';
+      const bought = env.buyRaw(facility.ownerId, line.product, quantity(need));
+      if (bought.total > 0) {
+        env.post(
+          facility.ownerId,
+          inventoryPurchase(bought.total, SOURCE, { ref: refOf(facility) }),
+        );
       }
-      if (buyQty > 0) {
-        const bought = env.buyRaw(facility.ownerId, line.product, quantity(buyQty));
-        if (bought.total > 0) {
-          env.post(
-            facility.ownerId,
-            inventoryPurchase(bought.total, SOURCE, { ref: refOf(facility) }),
-          );
-        }
-        receiveIntoLot(lot, buyQty, bought.total);
-      }
+      receiveIntoLot(lot, need, bought.total);
     }
     const batchesFromStock = Math.floor(lot.quantity / line.quantity);
     if (batchesFromStock < want) {
       want = batchesFromStock;
       reason = 'no_inputs';
-    }
-  }
-
-  // Direct labour is paid in cash at the start (discretionary).
-  if (recipe.laborCostPerBatch > 0 && want > 0) {
-    const cash = env.cash(facility.ownerId);
-    const affordable = cash <= 0 ? 0 : Math.floor(cash / recipe.laborCostPerBatch);
-    if (affordable < want) {
-      want = affordable;
-      reason = 'no_cash';
     }
   }
 

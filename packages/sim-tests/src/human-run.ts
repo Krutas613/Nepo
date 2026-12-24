@@ -12,6 +12,11 @@
  * | open + 30        | `store.set_price` = reference + 10% (fixed afterwards)           |
  * | 60               | `loan.request` for one plant's build cost, 12 months             |
  * | 61               | `facility.build` (second plant; configured when operating)       |
+ * | 62               | `store.build` (second store)                                     |
+ * | store 2 open     | restock from the second plant, price `null`                      |
+ * | store 2 open+30  | `store.set_price` = reference - 10%                              |
+ *
+ * Store i restocks from plant i, so both plants supply a store, at two different prices.
  */
 import { sortedKeys, submit, type World } from '@nepo/sim/engine';
 import { money, type CommandInput } from '@nepo/sim/schema';
@@ -22,6 +27,7 @@ export const HUMAN_DAYS = {
   markup: 30,
   loan: 60,
   secondPlant: 61,
+  secondStore: 62,
   end: 360,
 } as const;
 export const LOAN_TERM_MONTHS = 12;
@@ -78,16 +84,16 @@ export function humanCommands(world: World): CommandInput[] {
       },
     );
   }
-  if (tick === HUMAN_DAYS.buildStore) {
+  if (tick === HUMAN_DAYS.buildStore || tick === HUMAN_DAYS.secondStore) {
     out.push({
       type: 'store.build',
       issuer,
       payload: { companyId, storeFormatId: formatId, cityId },
     });
   }
-  for (const storeId of sortedKeys(state.retail.stores)) {
+  for (const [index, storeId] of sortedKeys(state.retail.stores).entries()) {
     const store = state.retail.stores[storeId];
-    const source = plants[0];
+    const source = plants[index];
     if (store?.status !== 'operating' || source === undefined) continue;
     const line = store.shelves[product];
     if (line === undefined || line.restock.sourceFacilityId === null) {
@@ -111,7 +117,11 @@ export function humanCommands(world: World): CommandInput[] {
       out.push({
         type: 'store.set_price',
         issuer,
-        payload: { storeId, productId: product, price: money(Math.round((reference * 11) / 10)) },
+        payload: {
+          storeId,
+          productId: product,
+          price: money(Math.round((reference * (index === 0 ? 11 : 9)) / 10)),
+        },
       });
     }
   }

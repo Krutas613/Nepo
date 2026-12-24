@@ -1,43 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SYSTEMS } from '@nepo/sim';
 import { ACCOUNTS } from '@nepo/sim/accounting';
 import { createWorld, hashState, restore, snapshot, step, type World } from '@nepo/sim/engine';
-import { EMPTY_SCENARIO, SMOKE_SCENARIO, type CompanyId, type Event } from '@nepo/sim/schema';
+import type { CompanyId, Event } from '@nepo/sim/schema';
 import { GoodsTracker } from './goods.js';
-import { HUMAN_DAYS, humanDriver } from './human-run.js';
+import { HUMAN_DAYS } from './human-run.js';
 import { runInvariants, type Violation } from './invariants.js';
-import { runSeed } from './runner.js';
 import { scenarioByName } from './scenarios.js';
-import { SEEDS, SYSTEMS } from './helpers.js';
+import { LedgerTally } from './ledger-tally.js';
+import { SEEDS } from './helpers.js';
 
-// M0: 5 seeds x 5 years, full invariant suite, hash stable across repeat runs.
-// M1 (ARCHITECTURE.md 15.1): the same with DEFAULT_SYSTEMS on smoke, vertical and human.
-describe.each([
-  ['smoke', SMOKE_SCENARIO, SYSTEMS],
-  ['empty', EMPTY_SCENARIO, SYSTEMS],
-  ['smoke+default', SMOKE_SCENARIO, DEFAULT_SYSTEMS],
-  ['vertical', scenarioByName('vertical').scenario, DEFAULT_SYSTEMS],
-  ['human', scenarioByName('human').scenario, DEFAULT_SYSTEMS],
-])('exit criteria: %s, 5 seeds x 5 years', (name, scenario, systems) => {
-  it.each(SEEDS)(
-    'seed %i: zero violations, identical hash sequence across two runs',
-    (seed) => {
-      const r = runSeed(seed, {
-        seeds: [seed],
-        years: 5,
-        scenario,
-        systems,
-        hashEvery: 1,
-        ...(name === 'human' ? { driver: humanDriver } : {}),
-      });
-      expect(r.ticks).toBe(1800);
-      expect(r.hashes).toHaveLength(1801);
-      expect(r.yearEndChecks).toBe(5);
-      expect(r.violations).toEqual([]);
-    },
-    600_000,
-  );
-});
+// The 5 seeds x 5 years sweeps are in `exit-*.test.ts` (exit-suite.ts).
 
 interface HumanRun {
   world: World;
@@ -51,6 +23,8 @@ function humanRun(seed: number, restoreAt?: number): HumanRun {
   const spec = scenarioByName('human');
   let world = createWorld({ seed, scenario: spec.scenario, systems: spec.systems });
   const goods = new GoodsTracker();
+  const ledger = new LedgerTally();
+  ledger.observe(world);
   const run: HumanRun = { world, events: [], hashes: [], violations: [] };
   while (world.state.tick < HUMAN_DAYS.end) {
     if (world.state.tick === restoreAt) {
@@ -60,9 +34,10 @@ function humanRun(seed: number, restoreAt?: number): HumanRun {
     spec.driver?.(world);
     step(world);
     goods.observe(world);
+    ledger.observe(world);
     run.events.push(...world.lastEvents);
     run.hashes.push(hashState(world.state));
-    run.violations.push(...runInvariants(world, { seed, goods }).violations);
+    run.violations.push(...runInvariants(world, { seed, goods, ledger }).violations);
   }
   run.world = world;
   return run;
@@ -81,11 +56,21 @@ describe('M1 exit criteria: scripted human run', () => {
     const plants = Object.values(world.state.manufacturing.facilities);
     const stores = Object.values(world.state.retail.stores);
     expect(plants.map((p) => p.status)).toEqual(['operating', 'operating']);
-    expect(stores.map((s) => s.status)).toEqual(['operating']);
+    expect(stores.map((s) => s.status)).toEqual(['operating', 'operating']);
     expect(of('production.completed').length).toBeGreaterThan(0);
     expect(of('store.restocked').length).toBeGreaterThan(0);
     const sold = of('store.sold');
     expect(sold.reduce((n, e) => n + e.payload.quantity, 0)).toBeGreaterThan(0);
+    // Both supply paths work: each plant supplies its own store, at a different price.
+    const restocks = of('store.restocked');
+    for (const [i, plant] of plants.entries()) {
+      expect(Object.values(plant.outputs).every((lot) => lot.issued > 0)).toBe(true);
+      const fed = restocks.filter((e) => e.payload.facilityId === plant.id);
+      expect([...new Set(fed.map((e) => e.payload.storeId))]).toEqual([stores[i]?.id]);
+    }
+    expect(new Set(sold.map((e) => e.payload.storeId))).toEqual(new Set(stores.map((s) => s.id)));
+    const prices = stores.map((s) => Object.values(s.shelves)[0]?.price);
+    expect(new Set(prices).size).toBe(2);
     expect(of('store.price_set').some((e) => e.payload.price !== null)).toBe(true);
 
     expect(of('loan.issued')).toHaveLength(1);
@@ -118,7 +103,7 @@ describe('M1 exit criteria: scripted human run', () => {
     expect(humanRun(3).hashes).toEqual(humanRun(3).hashes);
   });
 
-  it.each([17, 60, 61, 200])('snapshot/restore before tick %i continues identically', (at) => {
+  it.each([17, 60, 61, 62, 200])('snapshot/restore before tick %i continues identically', (at) => {
     const straight = humanRun(4);
     const resumed = humanRun(4, at);
     expect(resumed.violations).toEqual([]);

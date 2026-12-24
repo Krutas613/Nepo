@@ -29,6 +29,7 @@ import {
   type Quantity,
   type Result,
 } from '../schema/index.js';
+import { ownEntry } from './facility.js';
 import { issueCost, issueFromLot } from './lots.js';
 
 export type WithdrawErrorCode =
@@ -92,7 +93,8 @@ export function createManufacturingApi(
       return view().facilities[facilityId] ?? null;
     },
     availableOutput(facilityId, productId) {
-      return view().facilities[facilityId]?.outputs[productId]?.quantity ?? quantity(0);
+      const outputs = view().facilities[facilityId]?.outputs;
+      return (outputs && ownEntry(outputs, productId)?.quantity) ?? quantity(0);
     },
     facilitiesOf(ownerId, cityId) {
       const facilities = view().facilities;
@@ -112,7 +114,7 @@ export function createManufacturingApi(
       if (seen.status !== 'operating') {
         return fail('not_operating', `${facilityId} is still under construction`);
       }
-      const seenLot = seen.outputs[productId];
+      const seenLot = ownEntry(seen.outputs, productId);
       if (seenLot === undefined) {
         return fail('unknown_product', `${facilityId} holds no ${productId}`);
       }

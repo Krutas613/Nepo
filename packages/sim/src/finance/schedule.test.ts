@@ -1,10 +1,13 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { money } from '../schema/index.js';
+import * as barrel from './index.js';
 import {
   amortisationSchedule,
   interestFor,
   overdraftInterest,
+  payoffAmount,
+  previewNextPayment,
   principalDue,
   roundRate,
   splitRepayment,
@@ -117,4 +120,10 @@ describe('roundRate / splitRepayment', () => {
       principal: 1_000,
     });
   });
+});
+
+it('the finance barrel exports the schedule functions the UI and AI use', () => {
+  expect(barrel.amortisationSchedule).toBe(amortisationSchedule);
+  expect(barrel.previewNextPayment).toBe(previewNextPayment);
+  expect(barrel.payoffAmount).toBe(payoffAmount);
 });

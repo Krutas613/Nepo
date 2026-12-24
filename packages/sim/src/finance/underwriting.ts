@@ -11,7 +11,9 @@ import {
   ZERO_MONEY,
   addMoney,
   err,
+  maxMoney,
   money,
+  negMoney,
   ok,
   type Bank,
   type BalanceSheet,
@@ -41,7 +43,7 @@ export interface LoanQuote {
   annualRate: number;
   /** Principal part of the first scheduled payment (straight line). */
   firstPrincipalDue: Money;
-  /** `(liabilities + principal) / equity` after the draw. */
+  /** `effectiveDebt(liabilities, cash, principal) / equity`: debt to equity after the draw. */
   leverageAfter: number;
 }
 
@@ -66,6 +68,16 @@ export function annualRateFor(policyRate: number, spread: number): number {
   return roundRate(policyRate + spread);
 }
 
+/**
+ * What a company owes once `draw` is borrowed: liabilities, the draw, and the overdraft that is left
+ * (finance.md section 6a, R2). An overdraft is a negative cash balance, so the balance sheet does not
+ * show it as a liability; the draw pays it down first.
+ */
+export function effectiveDebt(liabilities: Money, cash: Money, draw: Money = ZERO_MONEY): Money {
+  const overdraft = maxMoney(ZERO_MONEY, negMoney(addMoney(cash, draw)));
+  return addMoney(addMoney(liabilities, draw), overdraft);
+}
+
 function reject(code: UnderwritingCode, message: string): Result<never, UnderwritingRejection> {
   return err({ code, message });
 }
@@ -73,13 +85,15 @@ function reject(code: UnderwritingCode, message: string): Result<never, Underwri
 /**
  * `assessLoan` (finance.md section 4): rejections in order `invalid_term`, `below_minimum`,
  * `insufficient_equity`, `principal_too_large`, `leverage_exceeded`; otherwise a quote at the first
- * tier whose `maxLeverage >= leverage after the draw`.
+ * tier whose `maxLeverage >= leverage after the draw`, where debt is `effectiveDebt` (so an overdraft
+ * counts). `cash` is the company's ledger cash, read at the same moment as `bs`.
  *
  * `insufficient_equity` also covers `equity <= 0` whatever `minEquity` says, so leverage is never a
  * division by zero or by a negative number.
  */
 export function assessLoan(
   bs: UnderwritingBalanceSheet,
+  cash: Money,
   principal: Money,
   termMonths: number,
   bank: ReadonlyBank,
@@ -115,7 +129,7 @@ export function assessLoan(
       `principal ${String(principal)} exceeds ${String(cap)} (equity x ${String(bank.maxPrincipalToEquity)})`,
     );
   }
-  const leverage = addMoney(bs.liabilities, principal) / equity;
+  const leverage = effectiveDebt(bs.liabilities, cash, principal) / equity;
   const tier = bank.spreadTiers.find((t) => leverage <= t.maxLeverage);
   if (tier === undefined) {
     return reject(
@@ -135,10 +149,16 @@ export function assessLoan(
 /**
  * The largest principal `assessLoan` accepts at the bank's `maxTermMonths` (finance.md section 7),
  * by binary search over integers (acceptance is monotone in principal: both the equity cap and the
- * leverage test only get harder as principal grows). `0` when even `minPrincipal` is refused.
+ * leverage test only get harder as principal grows; `effectiveDebt` is constant while the draw only
+ * repays an overdraft and rises one for one after that). `0` when even `minPrincipal` is refused.
  */
-export function availableCreditFor(bs: UnderwritingBalanceSheet, bank: ReadonlyBank): Money {
-  const accepts = (p: number): boolean => assessLoan(bs, money(p), bank.maxTermMonths, bank, 0).ok;
+export function availableCreditFor(
+  bs: UnderwritingBalanceSheet,
+  cash: Money,
+  bank: ReadonlyBank,
+): Money {
+  const accepts = (p: number): boolean =>
+    assessLoan(bs, cash, money(p), bank.maxTermMonths, bank, 0).ok;
   let lo: number = bank.minPrincipal;
   if (!accepts(lo)) return ZERO_MONEY;
   // The equity cap is an upper bound on any accepted principal.
@@ -155,17 +175,18 @@ export function availableCreditFor(bs: UnderwritingBalanceSheet, bank: ReadonlyB
 
 /**
  * UI preview (player-flow.md "Bank" view): underwrite a hypothetical loan from content, a balance
- * sheet and the policy rate, with the same rules and rejection codes as `loan.request`
+ * sheet, the ledger cash and the policy rate, with the same rules and rejection codes as `loan.request`
  * (including `no_bank`).
  */
 export function previewLoan(
   content: ReadonlyContentPack,
   bs: UnderwritingBalanceSheet,
+  cash: Money,
   policyRate: number,
   principal: Money,
   termMonths: number,
 ): Result<LoanQuote, UnderwritingRejection> {
   const bank = bankOf(content);
   if (bank === null) return reject('no_bank', 'no bank is available');
-  return assessLoan(bs, principal, termMonths, bank, policyRate);
+  return assessLoan(bs, cash, principal, termMonths, bank, policyRate);
 }

@@ -17,10 +17,10 @@ Phases: **`apply`** (commands) and **`production`**. No `market` handler in M1 (
 
 ## 2. Content (`data/`)
 
-| File                       | Type           | Fields                                                                                                                                                                                                                                               |
-| -------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `data/facility_types.json` | `FacilityType` | `id, name, kind ('farm'/'mine'/'factory'), buildCost: Money, constructionTicks: int >= 0, dailyOperatingCost: Money, capacity: Quantity >= 1 (max batches in progress), storageCapacity: Quantity >= 1 (finished units), usefulLifeMonths: int >= 1` |
-| `data/recipes.json`        | `Recipe`       | `id, name, facilityType, inputs: RecipeLine[], outputs: RecipeLine[] (>= 1), durationTicks: int >= 1, laborCostPerBatch: Money >= 0`                                                                                                                 |
+| File                       | Type           | Fields                                                                                                                                                                                                                                                            |
+| -------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `data/facility_types.json` | `FacilityType` | `id, name, kind ('farm'/'mine'/'factory'), buildCost: Money, constructionTicks: int >= 0, dailyOperatingCost: Money, capacity: Quantity >= 1 (max batches in progress), storageCapacity: Quantity >= 1 (finished units, per product), usefulLifeMonths: int >= 1` |
+| `data/recipes.json`        | `Recipe`       | `id, name, facilityType, inputs: RecipeLine[], outputs: RecipeLine[] (>= 1), durationTicks: int >= 1, laborCostPerBatch: Money >= 0`                                                                                                                              |
 
 Cross-reference: `recipe.facilityType` exists; every line's product exists; M1 content has one recipe
 whose single output has `category: 'consumer'`.
@@ -86,20 +86,24 @@ phase of the same tick.
    `production.completed { facilityId, recipeId, batches, outputs: [{ productId, quantity, cost }] }`.
 3. **Plan starts.** `recipe = content.recipes[recipeId]`; if none → `starvedReason = 'no_recipe'`, skip
    to 5. `want = min(targetBatches, capacity − Σ wip.batches)`; if `targetBatches === 0` → `'off'`.
-   Storage: `pendingOut = Σ over wip of batches × outQty` (primary output), `room = storageCapacity −
-outputs[primary].quantity − pendingOut`; `want = min(want, floor(room / outQty))` (`'storage_full'`).
-4. **Buy inputs (JIT) and start.** For each input line in recipe order: `need = want × qty −
-inputs[p].quantity`; if `need > 0`: `quote = economy.quoteRaw(p, need)`; if `quote.total > cash`
-   then `buyQty = floor(max(0, cash) / quote.unitPrice)` (`'no_cash'`), else `buyQty = need`; if
-   `buyQty > 0`: `q = economy.buyRaw(ownerId, p, buyQty)`; post `inventoryPurchase(q.total)` Dr 1200 /
-   Cr 1000; receive lot. Then `want = min(want, floor(inputs[p].quantity / qty))` over all inputs
-   (`'no_inputs'` if reduced). Labour: `labor = mulMoney(laborCostPerBatch, want)`; while
-   `labor > cash` reduce `want` (`'no_cash'`). If `want > 0`: issue `want × qty` from each input lot
-   (ADR-012 split) summing `materials`; post `productionStart(materials, labor)` Dr 1205 (materials +
-   labor) / Cr 1200 materials / Cr 1000 labor (labour line omitted when 0); push
+   The capacity limit sets no reason: the occupied slots are the plant's own batches, so a plant
+   running flat out is not starved.
+   Storage, for **every** output product (by-products included): `pendingOut = Σ over wip of batches ×
+outQty` of that product, `room = storageCapacity − outputs[p].quantity − pendingOut`;
+   `want = min(want, floor(room / outQty))` (`'storage_full'`).
+4. **Buy inputs (JIT) and start.** First cap `want` by cash: the largest `n <= want` whose missing
+   inputs (`economy.quoteRaw` of `n × qty − inputs[p].quantity`) plus `mulMoney(laborCostPerBatch, n)`
+   are affordable (`'no_cash'` if reduced; batches that cost nothing are always affordable). Then for
+   each input line in recipe order: `need = want × qty − inputs[p].quantity`; if `need > 0`:
+   `q = economy.buyRaw(ownerId, p, need)`; post `inventoryPurchase(q.total)` Dr 1200 / Cr 1000;
+   receive lot. Then `want = min(want, floor(inputs[p].quantity / qty))` over all inputs
+   (`'no_inputs'` if reduced). If `want > 0`: issue `want × qty` from each input lot (ADR-012 split)
+   summing `materials`; post `productionStart(materials, labor)` Dr 1205 (materials + labor) / Cr 1200
+   materials / Cr 1000 labor (labour line omitted when 0); push
    `{ recipeId, batches: want, startedTick: tick, completesTick: tick + durationTicks, value }`. If
-   `want < targetBatches` emit `production.starved { facilityId, reason, wanted: targetBatches, started: want }`
-   (one event per facility per day at most). `cash` is re-read from accounting after each posting.
+   `want < targetBatches` and a reason is set, emit `production.starved { facilityId, reason,
+wanted: targetBatches, started: want }` (one event per facility per day at most). `cash` is re-read
+   from accounting after each posting.
 5. **Operating cost.** If `dailyOperatingCost > 0`: post `cashPurchase(ACCOUNTS.OPEX_FACILITY, amount)`
    (non-discretionary; may take cash negative, ADR-014).
 6. **Depreciation (ADR-009).** If `ctx.date.isMonthEnd` and `accumulatedDepreciation < cost`: the
@@ -116,19 +120,18 @@ Rounding: only `scaleMoney`/`allocateMoney`/`mulMoney`. Quantities are integers 
 As built (M1 review, accepted):
 
 - **Starvation reason: the last binding limiter wins.** Limiters are evaluated in the order `off`,
-  `capacity`, `storage_full`, `no_cash` (materials), `no_inputs`, `no_cash` (labour); each one that
-  reduces `want` overwrites the reason. A cash-limited material purchase therefore usually reports
-  `no_inputs` (the purchase was reduced, then the stock check bound); `no_cash` survives only from
-  the labour check. Accepted for M1; M2 removes purchasing from manufacturing altogether
-  (`docs/design/m2-manufacturing-retail.md`), which makes the reasons unambiguous.
+  `storage_full`, `no_cash`, `no_inputs`; each one that reduces `want` overwrites the reason. Cash is
+  decided once, for inputs and labour together (code review), so a plant never spends its cash on
+  inputs for batches whose labour it cannot pay. `capacity` stays in `StarvedReason` but is not
+  produced. M2 removes purchasing from manufacturing altogether
+  (`docs/design/m2-manufacturing-retail.md`).
 - **`facility.set_recipe` creates zero lots** for every input and output of the recipe, so a
   withdrawal before the first batch completes reads `insufficient` rather than `unknown_product`.
   Zero lots satisfy every lot invariant.
 - **Zero-amount postings are skipped** (a zero ledger line is invalid): a zero `buildCost`, a batch
   of zero value, a zero-cost withdrawal and a zero purchase total post nothing.
-- **Required fix (small):** `primaryOutput` throws a plain `Error` for a recipe without outputs; an
-  impossible state must throw `InvariantError('manufacturing.recipe_no_outputs')` (ARCHITECTURE.md
-  section 12).
+- **A recipe without outputs** is an impossible state: `primaryOutput` throws
+  `InvariantError('manufacturing.recipe_no_outputs')` (ARCHITECTURE.md section 12).
 
 ## 6. Service (`MANUFACTURING_SERVICE: ServiceKey<ManufacturingApi>`)
 
@@ -193,7 +196,8 @@ No RNG in M1. Iteration via `sortedKeys` over facilities and lots; recipe lines 
 1. Every lot: `quantity >= 0`, `value >= 0`, `received − issued === quantity`, `quantity === 0 ⇒ value === 0`.
 2. Per entity: `Σ inputs.value === balance(1200)`, `Σ wip.value === balance(1205)`,
    `Σ outputs.value === balance(1210)` over that entity's facilities (exact integers).
-3. Per facility: `Σ wip.batches <= capacity`; `outputs[primary].quantity + pendingOut <= storageCapacity`;
+3. Per facility: `Σ wip.batches <= capacity`; for every output product `outputs[p].quantity +
+pendingOut <= storageCapacity`;
    `0 <= accumulatedDepreciation <= cost`; `targetBatches <= capacity`;
    `status === 'under_construction' ⇒ state.tick <= completesTick` (checked after the tick).
 4. Per entity PP&E: `Σ facility.cost (+ Σ store.cost) === balance(1500)` and
@@ -208,8 +212,8 @@ outQty` and `issued === Σ withdrawn` (checked via counters; `received − issue
 - Construction: `constructionTicks = 3` → operating on the 4th tick; no opex/depreciation before.
 - Production over 60 ticks with scripted `set_recipe`/`set_production`: WIP completes after
   `durationTicks`; outputs and lot counters match; `1200/1205/1210` reconcile each tick.
-- Starvation table: `no_recipe`, `off`, `capacity`, `storage_full`, `no_inputs` (economy stub
-  returning a huge price so cash limits purchases), `no_cash`.
+- Starvation table: `no_recipe`, `off`, `storage_full`, `no_cash` (including an economy stub
+  returning a huge price so cash limits purchases); busy slots report no reason.
 - Depreciation: `usefulLifeMonths = 7`, `cost = 1000` → charges sum to exactly 1000 and stop.
 - `withdraw`: success posts `internalTransfer` to the given account and splits value by
   `allocateMoney`; each error code; withdrawing everything leaves `value === 0`.

@@ -9,8 +9,15 @@
  * the result with `SnapshotSchema`). So every step is defensive: it rewrites only the parts that have
  * the expected shape, leaves anything else as it is for validation to reject, never throws on
  * malformed input, and never mutates its argument (it returns new objects along the changed paths).
+ * The one input a step refuses is a state that is recognisably newer than its label, because
+ * migrating it again would destroy data.
  */
-import { EMPTY_TYPED_SLICES, SCHEMA_VERSION, SnapshotError } from '../schema/index.js';
+import {
+  ACCOUNT_CODE_PATTERN,
+  EMPTY_TYPED_SLICES,
+  SCHEMA_VERSION,
+  SnapshotError,
+} from '../schema/index.js';
 
 export type MigrationStep = (state: unknown) => unknown;
 export type MigrationTable = Readonly<Partial<Record<number, MigrationStep>>>;
@@ -158,13 +165,32 @@ export function addChartAccountsV2(state: unknown): unknown {
   );
 }
 
+/** Prefixed account codes exist only from v2 on, so any ledger with one was not written by v1. */
+function hasV2AccountCodes(state: JsonRecord): boolean {
+  const accounting = state['accounting'];
+  const entities = isRecord(accounting) ? accounting['entities'] : undefined;
+  if (!isRecord(entities)) return false;
+  return Object.values(entities).some(
+    (ledger) =>
+      isRecord(ledger) &&
+      isRecord(ledger['accounts']) &&
+      Object.keys(ledger['accounts']).some((code) => ACCOUNT_CODE_PATTERN.test(code)),
+  );
+}
+
 /**
  * `MIGRATIONS[1]`: steps 1-3 of the note, in order; step 4 (nothing else changes) holds by
- * construction. Steps 2-3 are idempotent; step 1 is valid only for v1 input (the table guarantees
- * it never runs on v2 data).
+ * construction. Steps 2-3 are idempotent, but step 1 empties the domain slices, so it must never run
+ * on v2 data. The state hash cannot tell (it does not cover `schemaVersion`), so a v2 state labelled
+ * v1 is refused here with `SnapshotError('invalid')`.
  */
 export function migrateV1ToV2(state: unknown): unknown {
   if (!isRecord(state)) return state;
+  if (hasV2AccountCodes(state)) {
+    throw new SnapshotError('invalid', 'state labelled schema v1 has v2 account codes', {
+      fromVersion: 1,
+    });
+  }
   return addChartAccountsV2(rekeyAccountCodesV2(installTypedSlicesV2(state)));
 }
 

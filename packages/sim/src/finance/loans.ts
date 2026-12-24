@@ -33,7 +33,13 @@ import {
   type RequestLoanPayload,
   type Result,
 } from '../schema/index.js';
-import { interestFor, overdraftInterest, principalDue, splitRepayment } from './schedule.js';
+import {
+  accrualDays,
+  overdraftInterest,
+  principalDue,
+  splitRepayment,
+  unaccruedInterest,
+} from './schedule.js';
 import {
   assessLoan,
   bankOf,
@@ -138,6 +144,7 @@ export function requestLoan(
   if (bank === null) return err({ code: 'no_bank', message: 'no bank is available' });
   const assessed = assessLoan(
     env.accounting.balanceSheet(companyId),
+    env.accounting.cash(companyId),
     principal,
     termMonths,
     bank,
@@ -175,13 +182,16 @@ export function requestLoan(
 /**
  * `loan.repay` (early repayment, discretionary under ADR-014): rejections `unknown_loan`,
  * `not_owner`, `loan_not_active` (closed only), `invalid_amount` (< 1), `insufficient_cash`
- * (cash < amount). Pays accrued interest first, then principal; any excess over what is owed is not
- * taken. Emits `loan.repaid`, then `loan.closed` when nothing is owed any more. `monthsRemaining` is
+ * (cash < amount), all decided before anything is posted. Accrues interest to this tick on the
+ * principal before the repayment (finance.md section 6a, R1), then pays interest first, then
+ * principal; any excess over what is owed is not taken (`payoffAmount` is what closes the loan).
+ * Emits `loan.repaid`, then `loan.closed` when nothing is owed any more. `monthsRemaining` is
  * unchanged, so later straight-line instalments shrink (the reschedule).
  */
 export function repayLoan(
   slice: FinanceState,
   env: FinanceEnv,
+  content: ReadonlyContentPack,
   issuer: CompanyId,
   payload: DeepReadonly<RepayLoanPayload>,
 ): Result<Loan, CommandRejection<RepayLoanCode>> {
@@ -206,6 +216,7 @@ export function repayLoan(
       message: `cash ${String(cash)} is below the repayment ${String(amount)}`,
     });
   }
+  accrueLoanInterest(loan, bankForLoan(content, loan), env);
   const split = splitRepayment(amount, loan.accruedInterest, loan.outstanding);
   env.accounting.postOrThrow(
     loan.borrowerId,
@@ -306,14 +317,13 @@ export function processOverdraft(
 }
 
 /**
- * Step 2 (month end): accrue interest on the outstanding principal since `lastAccrualTick`
- * (prorating the first period), at `annualRate` plus `latePenaltySpread` while payments are missed.
+ * `accrueTo` (finance.md section 6a, R1): accrues interest on the outstanding principal from
+ * `lastAccrualTick` to this tick. The only place loan interest is posted; called at month end (step 2)
+ * and by `loan.repay` before the principal changes. Idempotent within a tick.
  */
 export function accrueLoanInterest(loan: Loan, bank: ReadonlyBank, env: FinanceEnv): void {
-  if (loan.status === 'closed' || loan.outstanding <= 0 || env.tick <= loan.drawnTick) return;
-  const days = env.tick - loan.lastAccrualTick;
-  const rate = loan.annualRate + (loan.consecutiveMissed > 0 ? bank.latePenaltySpread : 0);
-  const interest = interestFor(loan.outstanding, rate, days);
+  if (loan.status === 'closed') return;
+  const interest = unaccruedInterest(loan, bank, env.tick);
   if (interest > 0) {
     env.accounting.postOrThrow(
       loan.borrowerId,
@@ -321,7 +331,7 @@ export function accrueLoanInterest(loan: Loan, bank: ReadonlyBank, env: FinanceE
     );
     loan.accruedInterest = addMoney(loan.accruedInterest, interest);
   }
-  loan.lastAccrualTick = env.tick;
+  loan.lastAccrualTick += accrualDays(loan, env.tick);
 }
 
 /**
@@ -367,7 +377,8 @@ export function payScheduledInstalment(loan: Loan, bank: ReadonlyBank, env: Fina
  *
  * 1. every company (`sortedKeys(companies)`; a missing credit record is created): overdraft flags,
  *    daily accrual, month-end settlement;
- * 2-3. on month end, every loan in `sortedKeys(loans)`: accrual then scheduled payment;
+ * 2-3. on month end, every loan in `sortedKeys(loans)` not drawn this tick: accrual then scheduled
+ *    payment;
  * 4. every company again: flags only, so a payment made in step 3 (or the month-end overdraft
  *    settlement) that took cash negative or past the limit is flagged the same tick. This keeps
  *    ADR-014's "after every tick, cash < 0 ⇒ overdrawnSince !== null" exact.
@@ -385,7 +396,7 @@ export function runFinanceDay(
   if (isMonthEnd) {
     for (const id of sortedKeys(slice.loans)) {
       const loan = loanOf(slice, id);
-      if (loan.status === 'closed') continue;
+      if (loan.status === 'closed' || env.tick <= loan.drawnTick) continue;
       const loanBank = bankForLoan(content, loan);
       accrueLoanInterest(loan, loanBank, env);
       payScheduledInstalment(loan, loanBank, env);
