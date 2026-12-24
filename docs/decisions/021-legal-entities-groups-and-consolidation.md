@@ -34,8 +34,18 @@ mid-game.
   against cost of sales, `7210` intercompany dividends. Total equity is the residual, so
   `assets === liabilities + equity` holds exactly; non-controlling interest is reported inside it.
 - **Accepted simplifications:** unrealised intercompany profit in inventory is not eliminated
-  (bounded by the transfer markup cap); consolidated cash-flow sections are plain sums of member
-  sections; intercompany loans bear no interest; tax is per legal entity with no group relief.
+  (bounded by the wholesale value of the goods, because `transferPrice` is capped there);
+  consolidated cash-flow sections are plain sums of member sections; intercompany loans bear no
+  interest; tax is per legal entity with no group relief.
+- **Transfers cannot manufacture value.** The markup cap alone does not bound unrealised profit:
+  it compounds with every hop (20 hops at 30% raised group assets by 311M on 2M of goods, and
+  closing the holder then paid out 30% of that as cash). Two rules close this:
+  `transferPrice(sellerId, cost, marketValue) = min(cost × (1 + markup), max(cost, marketValue))`
+  with `marketValue` the wholesale value of the goods, and every liquidation of goods pays
+  `goodsSalvageFraction × min(carrying value, wholesale value)`.
+- **Group debt counts every member's overdraft.** The consolidated balance sheet reports
+  `overdraft = Σ max(0, −cash(member))`; summing cash first would hide one member's overdraft
+  behind another's cash while overdrafts stay per legal entity.
 
 ## Consequences
 

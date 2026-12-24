@@ -18,8 +18,9 @@ counterparties can push healthy companies under and chain.
 - **Resolution is atomic, inside one `finance` phase**, children before parents:
   1. `liquidateOwner(companyId)` on logistics, retail and manufacturing (in that order): contracts
      terminate **without penalty to either side**, rules and listings are removed, shipments,
-     inventory and sites are sold to the NPC liquidator at their content salvage fractions; each
-     system posts its own proceeds and losses.
+     inventory and sites are sold to the NPC liquidator at their content salvage fractions (goods:
+     the fraction of the lower of carrying value and wholesale value, `logistics.md` section 5);
+     each system posts its own proceeds and losses.
   2. Waterfall from the resulting cash: accrued interest and overdraft, loan principal pro rata,
      intercompany payables, then shareholders pro rata. Unpaid bank debt is forgiven (the NPC bank
      absorbs it); unpaid intercompany balances are written off on both sides.

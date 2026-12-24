@@ -19,7 +19,9 @@ Phases: `apply` (commands) and `finance` (section 5). RNG sub-streams: `sentimen
 `stock/<companyId>`, `entrants`.
 
 **Debt everywhere in this document** is `bs.liabilities + overdraft`, where `overdraft` is
-`Σ max(0, −cash)` over the group's members (finance.md R2); `groupDebt(rootId)` is the one helper.
+`Σ max(0, −cash)` over the group's members (finance.md R2; from M2 this is
+`ConsolidatedBalanceSheet.overdraft`, `m2-accounting-subsidiaries.md` section 10, never
+`max(0, −Σ cash)`); `groupDebt(rootId)` is the one helper.
 
 ## 2. Content (`data/finance/`)
 

@@ -164,13 +164,18 @@ ownShare(m)    = group's stores' revenue in market m last month / all stores' re
 - **Wire new sites** (a site with no rules or no recipe): a facility gets `facility.set_recipe`
   (the recipe chosen when it was built: the highest-ROI recipe of its type for the product) and
   `facility.set_production` at capacity; a listing for its output with
-  `askPrice = max(ceil(unitCost × (1 + minMargin)), round(wholesalePrice × (1 + priceBias)))` (null
-  before the first batch) and `reserve` = two days of the group's own pull. A store gets
+  `askPrice = max(ceil(unitCost × (1 + minMargin)), min(round(wholesalePrice × (1 + priceBias)), floor(0.97 × importPrice)))`
+  (null before the first batch; import parity is a fixed multiple of the indexed base price since
+  the M2 proving round, `m2-economy.md` section 7, and a listing above it sells nothing) and
+  `reserve` = two days of the group's own pull. A store gets
   `store.set_price { price: null }` for its assortment (the `maxLines` allowed products with the
   highest `potentialDemand × (referencePrice − wholesalePrice)`), and one supply rule per line:
   sources = the group's holders that stock the product, nearest first (at most three), then
   `market`; `reorderPoint` = 3 days and `targetStock` = 7 days of `potentialDemand × reachShare`,
-  capped at `shelfCapacity / lines`.
+  capped at `shelfCapacity / lines`. (The 7-day target is tied to `pricing.coverDays 4`: shelf
+  stock beyond `coverDays` of sales lowers the consumer reference price, `m2-economy.md` sections 2
+  and 6.3. A longer target would cut order count, `performance.md` section 9, but must be moved
+  together with `coverDays` and re-swept; the M2 proving round kept 3 and 7.)
 - **Production targets** per facility: `pull = hist.units / 30`;
   `desired = ceil(1.1 × pull / outputPerBatch)`; output stock above `0.8 × storageCapacity`:
   `× 0.75`; below `0.2 ×` with no starvation: `+ max(1, ceil(0.1 × capacity))`; clamp to
@@ -198,7 +203,8 @@ p = min(round(p), floor(anchorPrice × maxMarkup));  p = max(p, floor)          
 submit store.set_price iff |p − cur| >= priceChangeMin × cur
 ```
 
-Listings are repriced with the same floor and `desired = wholesalePrice × (1 + priceBias)`.
+Listings are repriced with the same floor and
+`desired = min(wholesalePrice × (1 + priceBias), 0.97 × importPrice)`.
 
 ### 4.4 Finance (monthly), per entity of the group
 
@@ -228,11 +234,15 @@ Candidates, each with an estimated annual ROI (profit per day × 360 / indexed b
   `profit = Σ units_p × (referencePrice_p − landed_p) − inflate(opex + rent) − buildCost / (usefulLifeMonths × 30)`,
   with `landed_p` the cheapest delivered cost from the group's holders or `importPrice`.
 - **Factory** for product `p` that the group buys (its rules with a `market` source: daily need
-  from last month's sales or `dailyInputNeed`) or that the market lacks
-  (`0.5 × max(0, wholesale.lastWanted − lastListed)`), in the home city and each city where the
-  group has a site (at most five), for each recipe and facility type:
+  from last month's sales or `ManufacturingApi.inputNeed(facility, p, 1)`) or that the market lacks
+  (`0.5 × max(0, wholesale.wantedEma − wholesale.listedEma)`: the smoothed excess of market
+  purchases, imports included, over effective listed supply, `m2-economy.md` section 7), in the
+  home city and each city where the group has a site (at most five), for each recipe and facility
+  type:
   `capacityOut = capacity × outputPerBatch / durationTicks`, `util = min(1, demand / capacityOut)`,
-  `profit = util × capacityOut × (0.95 × importPrice(p) − unitVariableCost) − inflate(opex) − buildCost / (usefulLifeMonths × 30)`,
+  `sell = min(wholesalePrice(p), 0.95 × importPrice(p))` (import parity no longer follows the
+  wholesale level, so the level must enter the estimate directly),
+  `profit = util × capacityOut × (sell − unitVariableCost) − inflate(opex) − buildCost / (usefulLifeMonths × 30)`,
   inputs valued at the group's own cost when it makes them, else `importPrice`.
 - **Raw producer**: the factory rule for raw inputs, only in cities whose region lists the resource.
 

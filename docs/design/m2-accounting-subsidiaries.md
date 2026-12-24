@@ -5,6 +5,10 @@ and a short finance delta (section 10). Extends `accounting.md`. Companion ADRs:
 retention), 020 (shared lots), 021 (entities, groups, consolidation), 017 (the giver posts),
 026 (epoch prices). Types: `docs/design/schema-m2.md`.
 
+Amended after the M2 proving round (issues PERF-1, PERF-2, PERF-3, LOG-3, C12): the lot split fast
+path, `postFlow`, where `byAccount` is stored, the retention wording, the capped `transferPrice`
+and the consolidated `overdraft` differ from the first draft.
+
 ## 1. Scope
 
 Corporate income tax with loss carryforward per region; subsidiaries with intercompany funding and
@@ -174,6 +178,23 @@ Issue of `n` from a lot of `q`: `cost = n === q ? value : allocateMoney(value, [
 the same split for `qualityPoints`. Receipt requires `0 <= qualityPoints <= 100 × quantity` and no
 cost or points without units.
 
+**The definition above is the contract; the implementation must not call `allocateMoney` on the
+hot path.** At target scale every lot issue ran two `allocateMoney` calls (array allocation and a
+sort each), one of the two largest costs of the step. `issueCostOf` uses a two-way split with no
+allocation:
+
+```
+splitTwo(v, n, q):  a = v × n / q;  b = v × (q − n) / q;  fa = trunc(a);  fb = trunc(b);  left = v − fa − fb
+  left === 0: fa
+  left === 1: a − fa >= b − fb ? fa + 1 : fa        // the first part wins a tie, as in allocateMoney
+  otherwise:  allocateMoney(v, [n, q − n])[0]       // fallback
+```
+
+Accounting ships the property test `splitTwo(v, n, q) === allocateMoney(v, [n, q − n])[0]` over
+random safe-integer inputs including values near `Number.MAX_SAFE_INTEGER / q` (the prototype
+matched in 2,000,000 random cases); any mismatch found later is fixed in `splitTwo`, never by
+changing the contract.
+
 ## 5. New builders
 
 All return `JournalEntryInput`. **Flow** builders set `coalesce: true` (section 6); **discrete**
@@ -221,6 +242,26 @@ Balances are always current, so cash reads between postings stay exact and calle
 `post` returns the stored (possibly merged) entry. Every merged amount is re-checked as a safe
 integer. `ledger.posted` is no longer emitted (ADR-018).
 
+**`postFlow`: the two-line fast path.** Most recurring postings are one debit and one credit of the
+same amount, and at target scale the general `post` (line array, per-entry `Map`, deltas pass) was
+the other dominant cost of the step. The service therefore also offers
+
+```ts
+postFlow(entityId: CompanyId, source: string, memo: string, debit: AccountCode, credit: AccountCode, amount: Money): void;
+```
+
+It checks that the entity exists, `amount` is a positive safe integer, both accounts exist and
+differ, and both resulting balances are safe integers (`InvariantError('accounting.post_flow')`
+otherwise, as `postOrThrow`); then it updates the two balances and merges into the day's coalesced
+entry for `(entityId, source, memo)` exactly as the block above would for
+`{ source, memo, coalesce: true, lines: [dr(debit, amount), cr(credit, amount)] }`, without
+building a line array or a `Map`. **Equivalence is the contract:** state after `postFlow(...)`
+is identical to state after `post` of that entry (journal, balances, `coalesce.index`), so the
+replay identity and invariant 12.2 need no change. Every two-line flow builder of section 5 has a
+`source`/`memo` pair exported as constants so that systems call `postFlow` with the same key the
+builder would produce. Entries with more than two lines (`retailSale`, `productionStart`,
+`inventoryLiquidation`) and all discrete entries keep using `post`.
+
 ## 7. Corporate income tax
 
 Per legal entity, rule `R = content.accounting.tax[tax.regionId] ?? defaultTax`. In `close`, on
@@ -258,6 +299,14 @@ finance's overdraft flags stay exact after every tick. There is no group relief 
 
 From v3 every `byAccount` record written into a report is **sparse**: accounts whose amount is 0
 are omitted, and a missing code means 0 (the rule migrated reports already follow).
+
+**`byAccount` is kept only where it is read.** `IncomeStatement.byAccount` and
+`BalanceSheet.byAccount` become optional. They are written on every `month` report and on the
+`year` report just appended; `quarter` reports never carry them, and when a `year` report is
+appended the `byAccount` records of that ledger's previous `year` report are deleted (entity and
+group ledgers alike). Everything that needs per-account figures reads month reports, which always
+have them: `combineReports` for a quarter or a group year, and the consolidation below (`4900`,
+`7210`). The detail was 42% of report bytes, and reports were 1.76 MB at year 20 against 0.5 planned.
 
 Consolidated month report, with `M_e` the member reports, `Σ` over members, `S` the subsidiaries
 (members other than the root), `own(s) = s.ownershipBps / 10000`, and `eff(s)` the product of `own`
@@ -312,11 +361,19 @@ ledger together with its openings; entries of a deleted entity are removed in th
 **Reports, month ends:** per entity and per group keep the last `monthReports`, `quarterReports`,
 `yearReports` reports of each kind (order preserved).
 
-Sizing (ADR-019, measured at about 1.5 µs of hash per entry): about 30 legal entities with about 15
-flow kinds each give about 450 coalesced entries per day, so `flowDays 3` retains about 1,400
-entries (about 2 ms of hash, about 0.35 MB); thirty days would be about 13,500 entries and about
-20 ms, hence the default. Discrete entries number tens per company per year. The v2 to v3
-migration prunes an existing journal once with the same rule, so old saves shrink on load.
+**What "bounded" means.** From year 2 on, the journal length, the `month` and `quarter` report
+counts and every history length are constant for a constant set of entities. The one permitted
+growth is **one `year` report per ledger per year until `yearReports` (default 20) is reached**:
+the year ring fills at year 20, not at year 2, and tests and invariants are worded accordingly
+(section 13; ARCHITECTURE.md section 13 item 12).
+
+Sizing (measured in the target-scale prototype, 30 entities and 11 groups, 20 years): about 490
+coalesced entries per day; about 2,790 retained journal entries (about 1,565 flow entries of the
+last `flowDays 3` days and about 1,230 discrete ones, mostly monthly loan repayments kept 360
+days), 0.64 MB; 41 ledgers × 41 reports = 1,681 reports at year 20 at about 1 KB each before the
+`byAccount` rule of section 8 (1.76 MB, about 1.2 MB after it); ledgers 0.15 MB. Thirty days of
+flow retention would be about 14,000 entries, hence the default of 3. The v2 to v3 migration
+prunes an existing journal once with the same rule, so old saves shrink on load.
 
 ## 10. Service additions and the finance delta
 
@@ -325,9 +382,18 @@ interface ConsolidatedBalanceSheet extends BalanceSheet {
   members: CompanyId[];
   goodwill: Money;
   nonControllingInterest: Money;
+  overdraft: Money; // Σ over members of max(0, −cash(member)); NOT max(0, −Σ cash)
 }
 interface AccountingApi {
   /* M1 methods */
+  postFlow(
+    entityId: CompanyId,
+    source: string,
+    memo: string,
+    debit: AccountCode,
+    credit: AccountCode,
+    amount: Money,
+  ): void; // section 6: coalesced two-line posting, identical in effect to post()
   openEntity(entityId: CompanyId, parentId?: CompanyId, options?: { ownershipBps?: number }): void;
   setParent(
     entityId: CompanyId,
@@ -342,17 +408,35 @@ interface AccountingApi {
   consolidatedBalanceSheet(rootId: CompanyId): ConsolidatedBalanceSheet; // read; a single-entity group returns its own sheet
   latestGroupReport(rootId: CompanyId, kind: PeriodKind): ConsolidatedReport | null; // read; single entity: its report wrapped
   groupReports(rootId: CompanyId, kind: PeriodKind, count: number): ConsolidatedReport[]; // read; last `count`, oldest first
-  transferPrice(sellerId: CompanyId, cost: Money): Money; //        read: scaleMoney(cost, 1 + transferMarkupBps / 10000)
+  transferPrice(sellerId: CompanyId, cost: Money, marketValue: Money): Money; // read: min(scaleMoney(cost, 1 + transferMarkupBps / 10000), max(cost, marketValue))
   intercompanyBalance(lenderId: CompanyId, borrowerId: CompanyId): Money; // read
   distributable(entityId: CompanyId): Money; //                     read
   taxRuleOf(entityId: CompanyId): TaxRule; //                       read
 }
 ```
 
+**`transferPrice` is capped at market value.** The caller (logistics) passes
+`marketValue = mulMoney(economy.wholesalePrice(P), quantity)`; accounting cannot call economy. The
+price is cost plus the seller's markup, but never above the goods' wholesale value and never below
+cost: `min(scaleMoney(cost, 1 + bps / 10000), max(cost, marketValue))`. Goods can be marked up to
+what they are worth and no further, however many times they are passed around the group. Without
+the cap every hop compounded up to 30%: twenty hops raised group assets by 311M on 2M of goods,
+inflating the consolidated equity that finance lends against (ADR-021).
+
 **Finance in M2** (finance agent; no new document): `assessLoan` takes
-`accounting.consolidatedBalanceSheet(rootOf(companyId))` (equity = total equity minus
+`bs = accounting.consolidatedBalanceSheet(rootOf(companyId))` (equity = total equity minus
 `nonControllingInterest`), so a subsidiary borrows on the group's strength and group leverage is
-what is capped; `minPrincipal`, `minEquity` and `overdraftLimit` are indexed with `inflate`; the
+what is capped. **Overdraft is debt per member** (finance.md R2 at group level): summing cash
+first would net one member's overdraft against another's cash, so for a borrower `b` with cash
+`c_b` and a draw `d`:
+
+```
+debtAfter = bs.liabilities + d + (bs.overdraft − max(0, −c_b)) + max(0, −(c_b + d))
+```
+
+(the other members' overdrafts stay debt; the draw first repays the borrower's own). For a
+single-entity group this is exactly R2: `liabilities + d + max(0, −(cash + d))`. Further:
+`minPrincipal`, `minEquity` and `overdraftLimit` are indexed with `inflate`; the
 policy rate now moves monthly, and a loan keeps the rate of its issue day; `FinanceApi.nextPayment`
 (finance.md) ships. Loans, credit flags and overdraft stay per legal entity.
 
@@ -377,8 +461,11 @@ floats are tax rates and basis-point ratios fed to `scaleMoney`. The coalesce in
    non-negative.
 7. Tax: `provisionedYtd >= 0`, and 0 after a year-end close; loss layers positive, ascending, inside
    the carryforward window; 4-7xxx balances are 0 after a year end (M1) with the tax entry included.
-8. Retention: report counts within policy; no flow entry older than `flowDays` and no entry older
-   than `discreteDays`; `journalPruned` never decreases; `byAccount` records hold no zero.
+8. Retention: report counts within policy, and per ledger
+   `year reports === min(years closed since the ledger opened, yearReports)`; no flow entry older
+   than `flowDays` and no entry older than `discreteDays`; `journalPruned` never decreases;
+   `byAccount` records hold no zero, are present on every `month` report and on each ledger's
+   latest `year` report, and absent elsewhere.
    **Replay identity** (section 9) for every entity and account, every tick. qa additionally keeps
    the previous tick's balances and asserts that every balance change equals the lines posted that
    tick (the journal entries with `tick === state.tick − 1`, read before they can be pruned:
@@ -403,9 +490,20 @@ floats are tax rates and basis-point ratios fed to `scaleMoney`. The coalesce in
   a hand-built 60% subsidiary: goodwill, non-controlling interest and `netIncomeToParent`.
 - fast-check: random group structures (up to 6 entities, depth 3) and random paired postings keep
   invariants 3, 4 and 6.
-- Retention: after 5 simulated years the journal length and report counts are constant from year 2
-  on; reports still combine into quarters and years; canonical size of the accounting slice is flat
-  between year 2 and year 5.
+- Retention: over 5 simulated years with a constant set of entities, the journal length and the
+  counts of `month` and `quarter` reports are constant from year 2 on, and the count of `year`
+  reports per ledger equals `min(years closed, yearReports)`; with `yearReports 5` in the fixture
+  the year ring is seen to stop growing; reports still combine into quarters and years; canonical
+  size of the accounting slice **without year reports** grows by at most 3% between year 2 and
+  year 5.
+- `byAccount`: present on months and the latest year only; a quarter and a group year built by
+  `combineReports` equal the ones built with full detail.
+- `postFlow` equals `post` of the same two-line coalesced entry (property over random sequences
+  mixing both: identical journal, balances and index); its rejections throw.
+- `splitTwo` equals `allocateMoney(v, [n, q − n])[0]` (property, section 4).
+- `transferPrice`: plain markup below market value; capped at market value; never below cost when
+  market value is below cost. Consolidated `overdraft` is the sum of member overdrafts (parent
+  +5,000,000 and subsidiary −4,000,000 give 4,000,000, not 0).
 - Replay identity: holds every tick over 720 ticks of mixed flow and discrete postings with
   `flowDays 1`; a test that writes a balance directly (bypassing `post`) is caught on that tick;
   pruning an entity's last entry leaves `journalOpening === balances`.

@@ -11,15 +11,27 @@ Slice interfaces are specified once, in the system documents, and are part of th
 `m2-economy.md` section 3, `m2-manufacturing-retail.md` sections 1, 2.2 and 3.2, `logistics.md`
 section 3, `m2-accounting-subsidiaries.md` section 3.2. This document adds everything else.
 
+**Amended after the M2 proving round** (before transcription started). Changes against the first
+draft that schema must pick up, all reflected below and in the system documents:
+`PricingTunables.coverDays`; `WholesaleTunables.coverDays`; `LogisticsTunables.autoMaxLeadTicks`
+and `autoCoverDays 7`; `MacroState.cyclePhase`; `CommodityState.volumeSmooth` (replaces
+`volumeEma`); `WholesaleState.wantedEma`/`listedEma` (replace `imbalanceEma`);
+`LogisticsState.rules` nested by destination and product, with `key`, `ownerId`, `destinationId`
+and `productId` removed from `SupplyRule`; `GoodsTally.disposed`; optional `byAccount` on
+`IncomeStatement` and `BalanceSheet`; `ConsolidatedBalanceSheet.overdraft`;
+`facility.recipe_set` payload; envelope and migration-table rules (sections 0 and 7); migration
+step 9 for queued commands; the corrected neutral defaults.
+
 ## 0. M1 follow-up (additive, no version bump; land first)
 
 ```ts
 // snapshot.ts
 interface Snapshot {
   /* existing fields */
-  scenarioHash?: string; // hash of canonicalJson(scenario), same function as `hash`; written always, verified when present
-  systems?: SystemId[]; //  ids registered when the save was written, in SYSTEM_ORDER; written always, verified when present
+  scenarioHash?: string; // hash of canonicalJson(scenario AS STORED in the file), same function as `hash`; written always, verified when present, before the scenario is parsed
+  systems?: SystemId[]; //  ids registered when the save was written, in SYSTEM_ORDER; written always, verified when present, as a set
 }
+// SnapshotEnvelopeSchema parses `scenario` as z.unknown(): the raw value is hashed first, then parsed with ScenarioSchema
 // new SnapshotError codes: 'scenario_hash_mismatch', 'systems_mismatch', 'content_reference'
 
 // content.ts
@@ -27,7 +39,14 @@ interface Snapshot {
 function checkContentReferences(state: WorldState, content: ContentPack): string[];
 ```
 
-Both envelope fields become **required** in v3. Engine behaviour is in ARCHITECTURE.md section 11.
+Both envelope fields are **required when `schemaVersion >= 3` and optional when it is lower**
+(a refinement on the envelope, not a plain required field): v2 saves written before the fields
+existed must keep loading. Two consequences of landing the fields before v3, both handled in
+ARCHITECTURE.md section 11: the scenario hash is checked against the raw stored scenario, because
+parsing a v2 scenario under v3 fills the new neutral defaults and changes its canonical form; and
+`systems` is compared as a set after adding the systems each pending migration introduces
+(`MIGRATIONS[2].addsSystems = ['logistics']`), because v3 adds a system and reorders `SYSTEM_ORDER`.
+Engine behaviour is in ARCHITECTURE.md section 11.
 `checkContentReferences` covers every authored id stored in a slice (facility `typeId`/`recipeId`,
 lot and shelf product keys, store `formatId`/`marketId`/`cityId`, loan `bankId`, economy market and
 product keys, and from v3 the ids added below); schema owns it because schema owns the slice types.
@@ -41,7 +60,7 @@ type SegmentId, ProductGroupId, TransportModeId, WarehouseTypeId, LocationTierId
 type HolderId = FacilityId | WarehouseId | StoreId;
 type SourceHolderId = FacilityId | WarehouseId;
 const HolderIdSchema, SourceHolderIdSchema; // unions of the entity-id schemas
-const HOLDER_PRODUCT_KEY_PATTERN = /^(fa|wh|st)_[0-9]{6,}:[a-z][a-z0-9_]*$/; // rule, listing and inbound keys
+const HOLDER_PRODUCT_KEY_PATTERN = /^(fa|wh|st)_[0-9]{6,}:[a-z][a-z0-9_]*$/; // listing and inbound keys, and the derived rule key in events
 const PAIR_KEY_PATTERN = /^co_[0-9]{6,}:co_[0-9]{6,}$/; //                     intercompany loan keys
 ```
 
@@ -163,25 +182,25 @@ Files: `data/product_groups.json`, `data/economy/{segments,wholesale}.json`,
 chosen so that a pack without it behaves as in M1. This keeps M1 fixtures, tests and v2 saves
 (whose scenario travels in the envelope) loadable with no scenario migration.
 
-| Addition                                    | Default                                                                                                                                                                      |
-| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `productGroups`                             | `{ general: { elasticity 1, cyclicality 0, retailMarkup 1, qualitySensitivity 0, brandSensitivity 0, segmentAffinity { all: 1 } } }`                                         |
-| `economy.segments`                          | `{ all: { priceSensitivity 1, priceTolerance 1, qualityWeight 0, brandWeight 0 } }`                                                                                          |
-| `Product.group / demandPerThousand / bulk`  | `'general'` / `0` / `1`                                                                                                                                                      |
-| `City.x, y / priceLevel / segmentShares`    | `0, 0` / `1` / `{ all: 1 }`                                                                                                                                                  |
-| `Region.resources / importLeadTicks`        | `[]` / `0`                                                                                                                                                                   |
-| `pricing.shareExponent / spillover`         | `1` / `1`                                                                                                                                                                    |
-| `macro.cycle / inflationBand / monetary`    | amplitude, noise 0, period 1800 / `{ 0, -0.5, 1 }` / sensitivities 0, floor 0, ceiling 1, step 0.0025                                                                        |
-| `CommoditySource` shock fields              | `shockRho 0, shockSigma 0, shockBound 0, cycleSensitivity 0`                                                                                                                 |
-| `economy.wholesale`                         | `{ alpha 0.05, beta 0.25, kappa 0.25, importPremium 1.35, importQuality 50 }`                                                                                                |
-| `FacilityType` additions                    | `inputStorageCapacity 1_000_000, salvageFraction 0.5, cancelRefundFraction 0.8`                                                                                              |
-| `Recipe` additions                          | `baseQuality 50, inputQualityWeight 0, techTrack null`                                                                                                                       |
-| `StoreFormat` additions                     | `trafficWeight 1, maxLines 50, groups ['general'], salvageFraction 0.5, cancelRefundFraction 0.8`                                                                            |
-| `production.techTracks`                     | `{}`                                                                                                                                                                         |
-| `retail.locationTiers / brand`              | `{ standard: { reach 1, buildCostFactor 1, dailyRent 0 } }` / gains 0.02, decays 0.005, weights 0.4 / 0.6, saturation 6, half-saturation 1, baseTrust 0.5, value weights 0.5 |
-| `logistics.modes / routes / warehouseTypes` | `{ road: { universal true, fixedCost 0, costPerThousandUnitKm 0, speedKmPerDay 1000, minLeadTicks 0 } }` / `[]` / `{}`                                                       |
-| `logistics.tunables`                        | `{ 14, 10, 30, 14, 0.3, true, 3, 4 }` in the order of `logistics.md` section 2                                                                                               |
-| `accounting`                                | `{ tax: {}, defaultTax { rate 0, lossCarryforwardYears null }, taxPaymentDay 15, retention { 3, 360, 13, 8, 20 }, maxTransferMarkupBps 3000, maxGroupSize 16 }`              |
+| Addition                                        | Default                                                                                                                                                                               |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `productGroups`                                 | `{ general: { elasticity 1, cyclicality 0, retailMarkup 1, qualitySensitivity 0, brandSensitivity 0, segmentAffinity { all: 1 } } }`                                                  |
+| `economy.segments`                              | `{ all: { priceSensitivity 1, priceTolerance 1, qualityWeight 0, brandWeight 0 } }`                                                                                                   |
+| `Product.group / demandPerThousand / bulk`      | `'general'` / `0` / `1`                                                                                                                                                               |
+| `City.x, y / priceLevel / segmentShares`        | `0, 0` / `1` / `{ all: 1 }`                                                                                                                                                           |
+| `Region.resources / importLeadTicks`            | `[]` / `0`                                                                                                                                                                            |
+| `pricing.shareExponent / spillover / coverDays` | `1` / `1` / `1`                                                                                                                                                                       |
+| `macro.cycle / inflationBand / monetary`        | amplitude, noise 0, period 1800 / `{ cycleSensitivity 0, min -0.5, max 1 }` (the full range of the M1 `inflationAnnual` validator) / sensitivities 0, floor 0, ceiling 1, step 0.0025 |
+| `CommoditySource` shock fields                  | `shockRho 0, shockSigma 0, shockBound 0, cycleSensitivity 0`                                                                                                                          |
+| `economy.wholesale`                             | `{ alpha 0.05, beta 0.25, kappa 0.2, coverDays 4, importPremium 1.25, importQuality 50 }`                                                                                             |
+| `FacilityType` additions                        | `inputStorageCapacity 1_000_000, salvageFraction 0.5, cancelRefundFraction 0.8`                                                                                                       |
+| `Recipe` additions                              | `baseQuality 50, inputQualityWeight 0, techTrack null`                                                                                                                                |
+| `StoreFormat` additions                         | `trafficWeight 1, maxLines 50, groups ['general'], salvageFraction 0.5, cancelRefundFraction 0.8`                                                                                     |
+| `production.techTracks`                         | `{}`                                                                                                                                                                                  |
+| `retail.locationTiers / brand`                  | `{ standard: { reach 1, buildCostFactor 1, dailyRent 0 } }` / gains 0.02, decays 0.005, weights 0.4 / 0.6, saturation 6, half-saturation 1, baseTrust 0.5, value weights 0.5          |
+| `logistics.modes / routes / warehouseTypes`     | `{ road: { universal true, fixedCost 0, costPerThousandUnitKm 0, speedKmPerDay 1000, minLeadTicks 0 } }` / `[]` / `{}`                                                                |
+| `logistics.tunables`                            | `{ 14, 10, 30, 14, 0.3, true, 7, 4, 4 }` in the order of `logistics.md` section 2 (`autoCoverDays 7`, `autoMaxLeadTicks 4`, `maxSourcesPerRule 4`)                                    |
+| `accounting`                                    | `{ tax: {}, defaultTax { rate 0, lossCarryforwardYears null }, taxPaymentDay 15, retention { 3, 360, 13, 8, 20 }, maxTransferMarkupBps 3000, maxGroupSize 16 }`                       |
 
 Exported constants: `DEFAULT_PRODUCT_GROUP_ID = 'general'`, `DEFAULT_SEGMENT_ID = 'all'`,
 `DEFAULT_LOCATION_TIER_ID = 'standard'`, `DEFAULT_TRANSPORT_MODE_ID = 'road'`. `EMPTY_CONTENT_PACK`
@@ -191,7 +210,19 @@ carries the defaults. Note the M1 price semantics: a default pack has `retailMar
 Cross-reference rules added (all `cross_reference`): the validation lists in `m2-economy.md`
 section 2, `m2-manufacturing-retail.md` section 2.1 and `logistics.md` section 2; every `group`,
 `techTrack`, tier, mode, segment, region and product id resolves; `siteCapacity` keys are tiers;
-`tax` keys are regions. Warnings (not errors) are reported by `validate-data` through a second
+`tax` keys are regions.
+
+**The defaults must pass the rules.** `checkContentPack` runs inside `ContentPackSchema.superRefine`
+and `ScenarioSchema` prefaults the content, so a cross-reference rule that rejects a neutral default
+breaks `createWorld`, `restore` and every M1 fixture, not only `assembleContentPack`. Schema ships
+the test: `EMPTY_CONTENT_PACK`, `SMOKE_SCENARIO`, every Milestone 1 fixture and the scenario inside
+a v2 save parse under v3. Rules that are only meaningful for the shipped pack are **not** in
+`checkContentPack`; `validate-data` applies them to `data/` as errors: `inflationBand.max ≤ 0.25`,
+"seeds must matter", and the retail side of import parity
+(`importPremium ≤ 0.85 × retailMarkup × priceLevel`; the default pack has `retailMarkup 1`). The
+input-storage sizing rule (`m2-manufacturing-retail.md` section 2.1) is a warning.
+
+Warnings (not errors) are reported by `validate-data` through a second
 return channel: `assembleContentPack(files): Result<{ pack: ContentPack; warnings: string[] }, ContentValidationError>`
 (**breaking** for `packages/tools` and the UI loader).
 
@@ -233,7 +264,10 @@ interface WorldState {
 `journalPruned: 0`, `coalesce: { tick: -1, index: {} }`, macro `cycle: 1`, ...).
 
 `accounting.ts` additionally: `JournalEntryInput.coalesce?: boolean` (carried onto `JournalEntry`);
-`EntityLedger.journalOpening`; sparse `byAccount`.
+`EntityLedger.journalOpening`; `IncomeStatement.byAccount?` and `BalanceSheet.byAccount?` become
+**optional and sparse** (written on `month` reports and on each ledger's latest `year` report only,
+`m2-accounting-subsidiaries.md` section 8); `ConsolidatedBalanceSheet.overdraft: Money` (a service
+return type, section 10 there).
 
 ## 5. `commands.ts`
 
@@ -280,7 +314,11 @@ type RejectionParams = Record<string, string | number>; // money as integer mino
 'production.starved'   { facilityId: FacilityId; reason: StarvedReason } // edge-triggered
 'macro.month_applied'  { tick: number; priceIndex: number; policyRate: number; inflationAnnual: number; cycle: number }
 'store.ordered'        { /* M1 */ locationTierId: LocationTierId }
+'facility.recipe_set'  { facilityId: FacilityId; recipeId: RecipeId | null; units: Quantity; proceeds: Money; loss: Money } // liquidated old inputs; zeros when none
 ```
+
+`supply.*` events carry the derived rule key `${destinationId}:${productId}` (`ruleKey`); rules are
+no longer stored under it.
 
 Added:
 
@@ -327,6 +365,11 @@ Added:
 State only; the scenario needs no migration because of the neutral defaults (it is re-parsed, which
 fills them). Apply in this order; every step is defensive and non-mutating as in `MIGRATIONS[1]`.
 
+The migration table entry becomes
+`{ migrate: (state: unknown) => unknown; addsSystems: readonly SystemId[] }`, with
+`MIGRATIONS[2].addsSystems = ['logistics']` (used by the `systems` check of ARCHITECTURE.md
+section 11 step 4).
+
 1. **companies:** add `status: 'active'`, `homeCity: null`, and `scenarioIndex` = position of the
    company in ascending id order (every v2 company is a scenario company).
 2. **lots:** every `InventoryLot` (facility `inputs`/`outputs`, shelf `lot`) gains
@@ -335,38 +378,57 @@ fills them). Apply in this order; every step is defensive and non-mutating as in
    `stats: EMPTY_SITE_STATS`; state gains `research: {}` and, per product `p` found in any facility
    lot, `tally[p] = { produced: Σ outputs[p].received, consumed: Σ inputs[p].issued, disposed: 0 }`.
 4. **logistics** (new slice, built before retail's `restock` is dropped): `EMPTY_LOGISTICS_STATE`,
-   plus one rule per shelf line whose `restock.sourceFacilityId !== null`:
-   `{ key: `${storeId}:${productId}`, ownerId, destinationId: storeId, productId, sources: [{ kind: 'holder', holderId: sourceFacilityId }], reorderPoint: max(0, targetStock − 1), targetStock, modeId: null, enabled: true, auto: false, lastOrderTick: null, lastResult: null }`;
-   and per product `tally[p] = { pickedUp: Σ facility outputs[p].issued, boughtNpc: Σ facility inputs[p].received, landed: Σ shelf lot[p].received + Σ facility inputs[p].received, liquidated: 0 }`.
+   plus one rule per shelf line whose `restock.sourceFacilityId !== null`, stored at
+   `rules[storeId][productId]`:
+   `{ sources: [{ kind: 'holder', holderId: sourceFacilityId }], reorderPoint: max(0, targetStock − 1), targetStock, modeId: null, enabled: true, auto: false, lastOrderTick: null, lastResult: null }`;
+   and per product `tally[p] = { pickedUp: Σ facility outputs[p].issued, boughtNpc: Σ facility inputs[p].received, landed: Σ shelf lot[p].received + Σ facility inputs[p].received, liquidated: 0, disposed: 0 }`.
+   (With the same-day arrivals of `logistics.md` section 6 step 5b, such a rule restocks a
+   same-city store every day, as the M1 policy did.)
 5. **retail:** every store loses `brand`, gains `locationTierId: 'standard'` and
    `stats: EMPTY_SITE_STATS`; every shelf line loses `restock`, gains `soldMonth: 0`,
    `soldLastMonth: 0`, `stockoutDaysMonth: 0`, `stockoutDaysLastMonth: 0`; state gains `brands: {}`
    and `tally[p] = { sold: Σ (lot.issued − shrunk), shrunk: Σ shrunk, disposed: 0 }`.
-6. **economy:** `macro` gains `cycle: 1`, `cycleNoise: 0`, `inflationAnnual: 0`, `history: []`;
+6. **economy:** `macro` gains `cycle: 1`, `cycleNoise: 0`, `cyclePhase: 0`, `inflationAnnual: 0`, `history: []`;
    every product market loses `demandRemaining`, gains `anchorPrice: referencePrice`,
    `wantedToday: soldToday`, `unservedToday: 0`, `clearedTick: -1`, `lastWanted: lastSold`,
    `soldMonth: 0`, `soldLastMonth: 0`, `revenueMonth: 0`, `revenueLastMonth: 0`, `history: []`; every
-   commodity gains `shock: 0`, `history: []`; state gains `wholesale: {}` (economy creates missing
-   wholesale and product-market entries lazily in `macro`).
+   commodity loses `volumeEma`, gains `volumeSmooth: lastPurchased` (the migration cannot read
+   content; the filter reaches the true value within days), `shock: 0`, `history: []`; state gains
+   `wholesale: {}` (economy creates missing wholesale and product-market entries lazily in `macro`,
+   with `wantedEma: 0`, `listedEma: 0`).
 7. **accounting:** per ledger: add chart rows `a1215`, `a6400`, `a6500`, `a7200`, `a7210`, `a7300`
    (balance 0, openings 0; names and types from `m2-accounting-subsidiaries.md` section 2); add
    `ownershipBps: 10000`, `investmentCost: 0`, `acquisitionEquity: 0`, `transferMarkupBps: 0`,
-   `tax: { regionId: null, provisionedYtd: 0, lossLayers: [] }`, `journalOpening: {}`; make every
-   report `byAccount` sparse; keep only the last 13/8/20 reports per kind. State: `groups: {}`,
+   `tax: { regionId: null, provisionedYtd: 0, lossLayers: [] }`, `journalOpening: {}`; keep only
+   the last 13/8/20 reports per kind; make `byAccount` sparse on `month` reports and on the latest
+   `year` report and delete it from every other report. State: `groups: {}`,
    `intercompanyLoans: {}`, `coalesce: { tick: -1, index: {} }`. **Journal:** remove every entry with
    `tick <= state.tick − 3`, adding its lines to its entity's `journalOpening`; set `journalPruned`
    to the number removed. (v2 entries carry no `coalesce` flag; the one-off prune treats them all as
    flows.)
 8. **finance:** unchanged.
+9. **pendingCommands** (validated with `CommandSchema`; a save made after issuing an order and
+   before the next tick is ordinary play), keeping `seq`, `tick`, `issuer` and order:
+   - `store.build`: payload gains `locationTierId: 'standard'`;
+   - `store.set_restock_policy` with a source becomes `logistics.set_supply_rule`
+     `{ destinationId: storeId, productId, sources: [{ kind: 'holder', holderId: sourceFacilityId }], reorderPoint: max(0, targetStock − 1), targetStock, modeId: null, enabled: true }`;
+   - `store.set_restock_policy` with a null source becomes `logistics.remove_supply_rule`
+     `{ destinationId: storeId, productId }`.
+
+   The M1 command also created the shelf line; if the line is absent the converted rule is
+   rejected with `destination_rejects` at the next tick, which is acceptable. No other M1 command
+   changes shape.
 
 Result: per-entity `Σ balance` unchanged; the replay identity holds; the goods identity of
 `logistics.md` section 11.8 holds (M1's direct transfers satisfy `pickedUp + boughtNpc === landed`).
 Regression hashes regenerate once for v3.
 
-Follow-ups by owner: **engine**: `MIGRATIONS[2]`, `COMPANY_SERVICE`, `issuer_inactive`,
-`ctx.reject(..., params?)`, required `scenarioHash`/`systems`, `sortedKeys` fast path,
-`hashStateBySlice`. **accounting**: chart rows, builders, lot helpers, coalescing, tax,
-consolidation, retention, `init` by `scenarioIndex`. **qa**: invariants of every M2 document; hashes.
+Follow-ups by owner: **engine**: `MIGRATIONS[2]` with `addsSystems`, `COMPANY_SERVICE`,
+`issuer_inactive`, `ctx.reject(..., params?)`, `scenarioHash`/`systems` required from
+`schemaVersion 3` (optional below) with the raw-scenario hash and the set comparison, `sortedKeys`
+fast path, `hashStateBySlice`, `canonicalJson` without per-node path strings (`performance.md`
+section 5). **accounting**: chart rows, builders, lot helpers with `splitTwo`, coalescing,
+`postFlow`, tax, consolidation, retention, `init` by `scenarioIndex`. **qa**: invariants of every M2 document; hashes.
 **ui**: `store.set_restock_policy` → `logistics.set_supply_rule`; `store.build` tier; rejection
 `params`; removed events. **tools**: `assembleContentPack` result shape; new files.
 
@@ -381,10 +443,14 @@ Target: about 60 products in chains across 6 groups; 20 cities in 5 regions; eve
 and plausible, units chosen so every price is at least 100 minor units.
 
 **Groups (6)** with starting parameters `elasticity / cyclicality / retailMarkup / quality / brand`:
-`food 1.2 / 0.2 / 1.5 / 0.3 / 0.3`; `apparel 1.6 / 0.8 / 2.2 / 0.5 / 0.7`; `home 1.4 / 1.2 / 1.9 / 0.6 / 0.4`;
-`electronics 1.8 / 1.5 / 1.6 / 0.8 / 0.7`; `personal_care 1.3 / 0.4 / 2.0 / 0.4 / 0.6`;
+`food 1.2 / 0.2 / 1.8 / 0.3 / 0.3`; `apparel 1.6 / 0.8 / 2.2 / 0.5 / 0.7`; `home 1.4 / 1.2 / 1.9 / 0.6 / 0.4`;
+`electronics 1.8 / 1.5 / 1.8 / 0.8 / 0.7`; `personal_care 1.3 / 0.4 / 2.0 / 0.4 / 0.6`;
 `leisure 1.7 / 1.3 / 2.0 / 0.5 / 0.5`. Raw and intermediate products take the group of their main
-use. No consumer product has elasticity below 1.
+use. No consumer product has elasticity below 1. **No `retailMarkup` may be below
+`importPremium / (0.85 × lowest priceLevel)`** = `1.25 / (0.85 × 0.85)` = 1.73 with the suggested
+values (`validate-data` error, `m2-economy.md` section 2): a store must be able to sell an imported
+finished good at a margin in the cheapest city, or consumer markets without a local maker die.
+Food and electronics were 1.5 and 1.6 in the first draft and failed this.
 
 **Products (60):**
 
@@ -408,7 +474,12 @@ aim for 55% to 70%. `durationTicks` 1 to 5. `baseQuality` 40 to 60; `inputQualit
 **Facility types (about 10):** `farm`, `ranch`, `plantation`, `mine`, `oil_well`, and factories by
 family (`food_plant`, `textile_mill`, `materials_plant`, `assembly_plant`, `chemical_plant`). Build
 cost 5M to 80M, payback at 70% utilisation and base prices 3 to 6 years, operating cost 0.2% to 0.4%
-of build cost per day, `usefulLifeMonths` 120 to 300.
+of build cost per day, `usefulLifeMonths` 120 to 300. **`inputStorageCapacity` is shared by all
+inputs and must be sized to the recipes the type runs:** at least
+`capacity × ceil(11 / durationTicks) × Σ input line.quantity` for the hungriest recipe (11 =
+`autoMaxLeadTicks 4` + `autoCoverDays 7`; `validate-data` warns below it, and the plant then runs
+below capacity in proportion). Store `shelfCapacity` likewise holds every line: a store whose
+rules' targets sum above it gets them scaled down (`logistics.md` section 6 step 5.1).
 
 **Tech tracks (6):** one per group, five levels each, costs 2M, 5M, 12M, 25M, 50M; per level about
 +4 quality, +20 yield per mille, +30 labour discount per mille (cumulative totals authored).
@@ -424,7 +495,8 @@ as the low-tax domicile.
 
 **Demand:** `demandPerThousand` so that a 1,000,000 city wants 200 to 5,000 units a day depending on
 the product (staples high, durables low); do not author `Market.demand` except to switch a product
-off in a city (`baseDailyDemand: 0`).
+off in a city (`baseDailyDemand: 0`; the product then has no market entry there and
+`store.set_price` rejects it with `no_demand`).
 
 **Store formats (5):** `kiosk`, `corner_store`, `supermarket`, `department_store`,
 `specialty_store`: shelf capacity 300 to 20,000, `maxLines` 3 to 30, `trafficWeight` 0.5 to 4,

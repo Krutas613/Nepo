@@ -16,7 +16,10 @@ and logistics would add a third.
   `0 ≤ qualityPoints ≤ 100 × quantity`; an empty lot has 0.
 - Quality points move exactly like value. Receipt adds them. Issue of `n` units removes
   `allocateMoney`-style `apportion(qualityPoints, [n, quantity − n])[0]` (largest remainder, ties to
-  the lowest index), so issuing everything moves every point and nothing is created or lost.
+  the lowest index), so issuing everything moves every point and nothing is created or lost. That
+  split is the contract; the one implementation uses an allocation-free two-way split (`splitTwo`,
+  `m2-accounting-subsidiaries.md` section 4) proven equal to it by a property test, because lot
+  issues are on the hot path of every goods movement.
 - Displayed and offered quality is the derived average `qualityPoints / quantity` (float, never
   stored). Goods bought from the NPC source carry `content.economy.wholesale.importQuality` per unit.
 - **One implementation.** Accounting exports the lot helpers (`emptyLot`, `receiveLot`, `issueLot`,

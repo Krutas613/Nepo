@@ -35,21 +35,30 @@ charts restart after a load.
   loan draw and repay, tax, dividends, equity, intercompany funding, closing entry) always create
   their own entry and keep `ref`. No API change for callers.
 - **Reports** per entity and per group: the last 13 `month`, 8 `quarter` and 20 `year` reports
-  (tunable), and `byAccount` records are **sparse** (zero amounts omitted; a missing code means 0).
+  (tunable), and `byAccount` records are **sparse** (zero amounts omitted; a missing code means 0)
+  and kept only on `month` reports and on each ledger's latest `year` report (quarters and group
+  years are combined from months, which keep the detail).
 - **Bounded history in state**, monthly resolution only: reference price per product market,
   wholesale and commodity prices and macro indices keep 24 month-end samples; each facility, store
   and warehouse keeps the current month and 12 closed months of `SitePeriod`. Daily-resolution
   series stay a UI buffer that the UI may persist beside the snapshot, never inside `WorldState`.
-- **Targets** (`docs/design/performance.md`): canonical state at target scale ≤ 5 MB and constant
-  once every ring is full; journal ≤ 0.4 MB of it.
+- **Targets** (`docs/design/performance.md`, re-based on the target-scale prototype of the M2
+  proving round): canonical state at target scale ≤ 8 MB at year 20; journal about 0.65 MB of it.
+  From year 2 the journal length, the month and quarter report counts and every history length
+  are constant for a constant set of entities and sites; **the one permitted growth is one year
+  report per ledger per year until `yearReports` is reached** (the year ring fills at year 20, not
+  at year 2).
 
 ## Consequences
 
-- Sizing at target scale (about 30 legal entities, about 15 flow kinds each): about 450 coalesced
-  entries per day instead of several thousand, so 3 days of flows is about 1,400 entries, about 2 ms
-  of hash, against 24 ms for 30 days uncoalesced at a third of the scale. Thirty-day retention would
-  still cost about 20 ms per hash at target scale even coalesced, which is why the default is 3.
-- State is bounded by entity counts, not by years played; `snapshot()` cannot outgrow a string.
+- Sizing at target scale (30 legal entities and 11 groups, measured): 5,380 postings a day
+  coalesce into about 490 entries, so 3 days of flows is about 1,565 entries; about 1,230 discrete
+  entries are retained as well (monthly loan repayments live 360 days); together about 2,790
+  entries and 0.64 MB, flat from year 1 to year 20. Thirty-day flow retention would be about
+  14,000 entries even coalesced, which is why the default is 3.
+- State is bounded by entity counts, not by years played, in the sense defined under Targets
+  (measured: 6.35 MB at year 2, 7.25 MB at year 20, the difference being year reports);
+  `snapshot()` cannot outgrow a string.
 - The replay identity is exact under coalescing and pruning, with any retention.
 - Discrete entries, the ones a player wants to look back on, survive a year at negligible cost.
 - Coalesced entries carry no per-site `ref`; per-site figures come from `SitePeriod`.

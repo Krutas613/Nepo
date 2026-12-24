@@ -5,6 +5,10 @@ Owners of the code: `manufacturing` (`packages/sim/src/manufacturing`) and `reta
 differs it wins. Companion ADRs: 017 (logistics moves goods), 020 (quality points, shared lots),
 015 (clearing inputs), 018/019 (events, history), 026 (epoch prices). Types: `docs/design/schema-m2.md`.
 
+Amended after the M2 proving round (issues LOG-1, LOG-3, LOG-4, LOG-8, LOG-9, C6, C8, C9, C13):
+liquidation value, recipe changes, `inputNeed`, input storage sizing, the `no_demand` rejection and
+the marketing cash check differ from the first draft.
+
 ## 1. What changes from M1 (both systems)
 
 - **Neither system procures or moves goods.** Manufacturing no longer calls `quoteRaw`/`buyRaw`;
@@ -51,6 +55,18 @@ rent + depreciation + shrinkage. **facility**: units shipped out, their value at
 `revenue − cost − opex`. On `isMonthStart` each system pushes `month` to `history`, trims to 12 and
 zeroes `month`, before any other work of its phase.
 
+**Liquidating goods** (one rule for facilities, stores, delisted lines, warehouses and shipments;
+`logistics.md` section 5): for a lot of `quantity` units of `P` carried at `value`,
+
+```
+marketValue = mulMoney(economy.wholesalePrice(P), quantity)
+proceeds    = scaleMoney(min(value, marketValue), content.logistics.tunables.goodsSalvageFraction)
+post inventoryLiquidation(account, value, proceeds)     // Dr 1000 proceeds, Dr 6900 value − proceeds / Cr account value
+```
+
+The salvage fraction applies to the lower of carrying value and wholesale value, so a lot whose
+cost was raised by intercompany transfers cannot be turned into cash by closing its holder.
+
 ## 2. Manufacturing
 
 ### 2.1 Content
@@ -96,6 +112,20 @@ acyclic; tech levels are non-decreasing in every bonus; **margin sanity** per re
 `0.3 × Σ out.quantity × basePrice ≤ Σ in.quantity × basePrice + laborCostPerBatch ≤ 0.9 × Σ out.quantity × basePrice`
 (warning, not error: game-design may override deliberately).
 
+**Input storage sizing** (warning from `validate-data`): `inputStorageCapacity` is shared by all
+inputs of the running recipe, and an auto rule fills each input to what can be consumed in
+`L + autoCoverDays` days (`logistics.md` section 6 step 5.1). For every recipe `r` of a facility
+type `F`, with `L = max(max over regions of importLeadTicks, autoMaxLeadTicks)`:
+
+```
+F.inputStorageCapacity ≥ F.capacity × ceil((L + autoCoverDays) / r.durationTicks) × Σ over inputs of line.quantity
+```
+
+Below this the plant still runs, at a utilisation that falls in proportion (the effective targets
+of logistics scale the rules down; a plant with storage for one day of a two-input recipe ran at
+0.33), so it is a warning: the author either accepts the lower ceiling or enlarges the store.
+With the defaults (`L 4`, `autoCoverDays 7`) a one-day recipe needs 11 days of input.
+
 ### 2.2 State
 
 ```ts
@@ -129,13 +159,13 @@ Technology belongs to the **group root**: every facility of the group uses
 
 ### 2.3 Commands (phase `apply`)
 
-| Type                      | Payload                               | Rejections (in order; `{params}`)                                                                                                            | Effect / event                                                                 |
-| ------------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `facility.build`          | as M1                                 | as M1; `insufficient_cash {cost, cash}` uses `inflate(buildCost)`                                                                            | as M1, capitalised at the indexed cost                                         |
-| `facility.set_recipe`     | as M1                                 | as M1, then `resource_unavailable {productId, regionId}` (a `farm`/`mine` recipe with a raw output not in the facility's `region.resources`) | as M1 (zero lots for inputs and outputs)                                       |
-| `facility.set_production` | as M1                                 | as M1                                                                                                                                        | as M1                                                                          |
-| `facility.close`          | `{ facilityId }`                      | `unknown_facility`, `not_owner`                                                                                                              | section 2.5; `facility.closed { facilityId, proceeds, loss, cancelled }`       |
-| `research.set_budget`     | `{ companyId, trackId, dailyBudget }` | `not_owner`, `not_group_root`, `unknown_track`, `invalid_budget` (< 0), `track_complete`                                                     | set `dailyBudget` (creating the track state at level 0); `research.budget_set` |
+| Type                      | Payload                               | Rejections (in order; `{params}`)                                                                                                            | Effect / event                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `facility.build`          | as M1                                 | as M1; `insufficient_cash {cost, cash}` uses `inflate(buildCost)`                                                                            | as M1, capitalised at the indexed cost                                                                                                                                                                                                                                                                                                                                                                         |
+| `facility.set_recipe`     | as M1                                 | as M1, then `resource_unavailable {productId, regionId}` (a `farm`/`mine` recipe with a raw output not in the facility's `region.resources`) | as M1 (zero lots for inputs and outputs); with a non-null `recipeId`, every input lot whose product is not an input of the new recipe is liquidated (section 1 rule, account 1200, `tally.disposed += quantity`) and its record deleted; `facility.recipe_set { facilityId, recipeId, units, proceeds, loss }`. With `recipeId: null` the lots are kept (and liquidated when a later recipe does not use them) |
+| `facility.set_production` | as M1                                 | as M1                                                                                                                                        | as M1                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `facility.close`          | `{ facilityId }`                      | `unknown_facility`, `not_owner`                                                                                                              | section 2.5; `facility.closed { facilityId, proceeds, loss, cancelled }`                                                                                                                                                                                                                                                                                                                                       |
+| `research.set_budget`     | `{ companyId, trackId, dailyBudget }` | `not_owner`, `not_group_root`, `unknown_track`, `invalid_budget` (< 0), `track_complete`                                                     | set `dailyBudget` (creating the track state at level 0); `research.budget_set`                                                                                                                                                                                                                                                                                                                                 |
 
 ### 2.4 Phase `production`
 
@@ -180,11 +210,18 @@ later batches only.
 - `under_construction`: refund `scaleMoney(cost, cancelRefundFraction)`; post Dr 1000 refund,
   Dr 7500 remainder / Cr 1500 cost; `cancelled: true`.
 - `operating`: WIP is written off (`inventoryWriteOff(1205, Σ wip.value)`); every input and output
-  lot is liquidated (`inventoryLiquidation(account, value, scaleMoney(value, goodsSalvageFraction))`:
-  Dr 1000 proceeds, Dr 6900 remainder / Cr account; `tally.disposed += quantity`); the asset is sold
+  lot is liquidated by the rule of section 1 (accounts 1200 and 1210; `tally.disposed += quantity`);
+  the asset is sold
   with `assetDisposal(cost, accumulatedDepreciation, scaleMoney(cost − accumulatedDepreciation, salvageFraction))`.
-- The record is deleted. Logistics drops rules, listings and contracts that name it on its next
-  phase; goods in transit to it are liquidated on arrival.
+- The record is deleted. Logistics' housekeeping step (`logistics.md` section 6 step 0, the same
+  tick) deletes the rules that supplied it, its listings and its contracts, and removes it as a
+  **source** from other rules, which survive while they have another source; goods in transit to
+  it are liquidated on arrival.
+
+A recipe change strands nothing: inputs the new recipe does not use are liquidated by the command
+(section 2.3), logistics deletes the rules for them in step 0, and goods of those products still
+in transit wait and are liquidated after `maxWaitDays`. Without this the old inputs filled the
+shared input store for ever and the plant never ran the new recipe.
 
 ### 2.6 Service
 
@@ -204,8 +241,8 @@ interface ManufacturingApi {
   availableOutput(facilityId: FacilityId, productId: ProductId): Quantity;
   facilitiesOf(ownerId: CompanyId, cityId?: CityId): readonly FacilityId[];
   inputQuantity(facilityId: FacilityId, productId: ProductId): Quantity;
-  inputRoom(facilityId: FacilityId, productId: ProductId): Quantity; // 0 unless operating and an input of the current recipe; inputStorageCapacity − Σ input units
-  dailyInputNeed(facilityId: FacilityId, productId: ProductId): Quantity; // targetBatches × line.quantity
+  inputRoom(facilityId: FacilityId, productId: ProductId): Quantity; // physical room: 0 unless operating and an input of the current recipe; inputStorageCapacity − Σ input units (all products). Logistics subtracts goods in transit itself
+  inputNeed(facilityId: FacilityId, productId: ProductId, days: number): Quantity; // see below; 0 without a recipe or when not an input
   techLevel(companyId: CompanyId, trackId: TechTrackId): number; // of the company's group root
   // writes
   withdraw(
@@ -229,6 +266,20 @@ interface ManufacturingApi {
 `withdraw` is M1's (it posts Dr `destinationAccount` / Cr 1210) and additionally returns the quality
 points and adds to `stats.month` (`units`, `cost`, `revenue = mulMoney(economy.wholesalePrice(p), quantity)`).
 `receiveInput` posts nothing (the giver has posted, ADR-017) and rejects in the listed order.
+
+`inputNeed` is the one place that turns a production target into input units (it replaces
+`dailyInputNeed`, which ignored `durationTicks` and held up to 22.5 days of cover for a 5-day
+recipe). For the facility's recipe with input line `line` for the product:
+
+```
+needBatches(n) = min(targetBatches × n, capacity × ceil(n / max(1, durationTicks)))   // most batches that can start in n consecutive days
+fit            = floor(inputStorageCapacity / Σ over the recipe's inputs of line.quantity)   // whole batches the input store can hold
+inputNeed(f, p, n) = min(needBatches(n), fit) × line.quantity
+```
+
+Batches in progress occupy capacity, so a recipe of duration `d` starts at most `capacity` batches
+in any `d` days; starts can be bunched, which is why the window form is used and not a daily
+average. Logistics sizes auto rules with `inputNeed(L + 1)` and `inputNeed(L + autoCoverDays)`.
 
 ## 3. Retail
 
@@ -313,21 +364,23 @@ record. `reach(store) = format.trafficWeight × tier.reach` (derived from conten
 
 ### 3.3 Commands (phase `apply`)
 
-| Type                  | Payload                                                | Rejections (in order; `{params}`)                                                                                                                              | Effect / event                                                                                                     |
-| --------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `store.build`         | `{ companyId, storeFormatId, cityId, locationTierId }` | `not_owner`, `unknown_store_format`, `unknown_city`, `no_market`, `unknown_location_tier`, `no_site_available {tier, limit}`, `insufficient_cash {cost, cash}` | cost `= inflate(scaleMoney(buildCost, tier.buildCostFactor))`; creates the brand record if absent; `store.ordered` |
-| `store.set_price`     | as M1                                                  | as M1 with `category_not_allowed` covering category **or** group, then `too_many_lines {max}` when the line would be new                                       | as M1 (creates the line: this is how a product is listed)                                                          |
-| `store.delist`        | `{ storeId, productId }`                               | `unknown_store`, `not_owner`, `no_shelf_line`                                                                                                                  | liquidate any stock on the line, delete the line; `store.delisted { storeId, productId, units, proceeds, loss }`   |
-| `store.close`         | `{ storeId }`                                          | `unknown_store`, `not_owner`                                                                                                                                   | section 3.5; `store.closed { storeId, proceeds, loss, cancelled }`                                                 |
-| `brand.set_marketing` | `{ companyId, marketId, dailyBudget }`                 | `not_owner`, `unknown_market`, `invalid_budget` (< 0)                                                                                                          | set `dailyMarketing` (creating the brand record); `brand.marketing_set`                                            |
+| Type                  | Payload                                                | Rejections (in order; `{params}`)                                                                                                                                                                                    | Effect / event                                                                                                                                                    |
+| --------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `store.build`         | `{ companyId, storeFormatId, cityId, locationTierId }` | `not_owner`, `unknown_store_format`, `unknown_city`, `no_market`, `unknown_location_tier`, `no_site_available {tier, limit}`, `insufficient_cash {cost, cash}`                                                       | cost `= inflate(scaleMoney(buildCost, tier.buildCostFactor))`; creates the brand record if absent; `store.ordered`                                                |
+| `store.set_price`     | as M1                                                  | as M1 with `category_not_allowed` covering category **or** group, then `no_demand {productId, marketId}` (`!economy.hasProductMarket`), then `invalid_price`, then `too_many_lines {max}` when the line would be new | as M1 (creates the line: this is how a product is listed)                                                                                                         |
+| `store.delist`        | `{ storeId, productId }`                               | `unknown_store`, `not_owner`, `no_shelf_line`                                                                                                                                                                        | liquidate any stock on the line (section 1 rule, account 1230, `tally.disposed`), delete the line; `store.delisted { storeId, productId, units, proceeds, loss }` |
+| `store.close`         | `{ storeId }`                                          | `unknown_store`, `not_owner`                                                                                                                                                                                         | section 3.5; `store.closed { storeId, proceeds, loss, cancelled }`                                                                                                |
+| `brand.set_marketing` | `{ companyId, marketId, dailyBudget }`                 | `not_owner`, `unknown_market`, `invalid_budget` (< 0)                                                                                                                                                                | set `dailyMarketing` (creating the brand record); `brand.marketing_set`                                                                                           |
 
 ### 3.4 Phase `market`
 
 On `isMonthStart`: roll `stats` and the lines' month tallies. Then:
 
 1. **Construction and reset** as M1 (all stores).
-2. **Sales.** Group lines with `lot.quantity > 0` of operating stores by `(marketId, productId)`,
-   stores in `sortedKeys`. Offer: `price = line.price ?? referencePrice`, `quantity = lot.quantity`,
+2. **Sales.** A line whose product has no market entry (`!economy.hasProductMarket`; possible only
+   for lines migrated from v2, since `store.set_price` now rejects them) is skipped in this step:
+   no offer, `unmetToday 0`, no economy call. Group the other lines with `lot.quantity > 0` of
+   operating stores by `(marketId, productId)`, stores in `sortedKeys`. Offer: `price = line.price ?? referencePrice`, `quantity = lot.quantity`,
    `quality = lot.qualityPoints / lot.quantity`, `brand = brandStrength(owner, market)`,
    `reach = reach(store)`. One `economy.clearConsumerMarket` per group, groups in
    `sortedKeys(market)` then `sortedKeys(product)`. For each `sold_i > 0`: issue from the lot
@@ -340,10 +393,15 @@ On `isMonthStart`: roll `stats` and the lines' month tallies. Then:
    `stockoutDaysMonth`.
 3. **Shrinkage** as M1 (`tally[p].shrunk`).
 4. **Costs.** Per operating store: `inflate(dailyOperatingCost) + inflate(tier.dailyRent)`;
-   `isMonthEnd` depreciation. Per brand record with `dailyMarketing > 0`: spend it if
-   `cash >= dailyMarketing` (discretionary; else today's spend is 0). Accumulate per owner.
+   `isMonthEnd` depreciation. Accumulate per owner.
 5. **Post** per owner, `sortedKeys`: one `retailSale(revenue, cogs)`, one operating-cost entry
-   (6000), one `marketingSpend` (Dr 6300 / Cr 1000), one write-off entry, one depreciation entry.
+   (6000), one write-off entry, one depreciation entry. **Then marketing**, which is discretionary
+   (ADR-014) and must be tested against cash after the day's sales and costs are booked, once per
+   company and not once per market: `left = cash(owner)`; for the owner's brand records in
+   `sortedKeys(market)` with `dailyMarketing > 0`: if `left >= dailyMarketing`, the record's spend
+   is `dailyMarketing` and `left −= dailyMarketing`, else its spend today is 0; post one
+   `marketingSpend(Σ spend)` (Dr 6300 / Cr 1000) when the sum is positive. (Testing every record
+   against the same unposted cash let a company with 1,000 pay 800 in each of two markets.)
 6. **Brand update**, per company and market in `sortedKeys`, with `spend` = today's marketing actually
    paid, `pop` = the city's population, and the company's offers of today in that market:
 
@@ -366,9 +424,10 @@ Float sums run over offers in store order.
 
 ### 3.5 Closing a store
 
-`under_construction`: refund as for facilities. `operating`: every shelf lot is liquidated
-(Dr 1000 proceeds, Dr 6900 remainder / Cr 1230; `tally.disposed`), the asset is sold with
-`assetDisposal`, the record is deleted. Brand records persist and decay.
+`under_construction`: refund as for facilities. `operating`: every shelf lot is liquidated by the
+rule of section 1 (Dr 1000 proceeds, Dr 6900 remainder / Cr 1230; `tally.disposed`), the asset is
+sold with `assetDisposal`, the record is deleted. Brand records persist and decay. Logistics
+deletes the store's rules in its step 0 the same tick.
 
 ### 3.6 Service
 
@@ -378,7 +437,7 @@ interface RetailApi {
   store(storeId: StoreId): DeepReadonly<Store> | null;
   storesOf(ownerId: CompanyId, cityId?: CityId): readonly StoreId[];
   shelfQuantity(storeId: StoreId, productId: ProductId): Quantity;
-  shelfRoom(storeId: StoreId, productId: ProductId): Quantity; // 0 unless operating and the line exists; shelfCapacity − Σ units
+  shelfRoom(storeId: StoreId, productId: ProductId): Quantity; // physical room: 0 unless operating and the line exists; shelfCapacity − Σ units (all lines). Logistics subtracts goods in transit itself
   brandStrength(companyId: CompanyId, marketId: MarketId): number;
   // writes
   receive(
@@ -398,7 +457,9 @@ Pure exports for the UI and AI: `reachOf(content, store)`, `brandStrengthOf(stat
 
 ## 4. Events (transitions only)
 
-Manufacturing: `facility.ordered`, `facility.completed`, `facility.recipe_set`,
+Manufacturing: `facility.ordered`, `facility.completed`,
+`facility.recipe_set { facilityId, recipeId, units, proceeds, loss }` (the last three 0 when
+nothing was liquidated),
 `facility.production_set`, `facility.closed`, `production.starved { facilityId, reason }`,
 `production.resumed`, `research.budget_set`, `research.level_reached`.
 Retail: `store.ordered`, `store.opened`, `store.price_set`, `store.delisted`, `store.closed`,
@@ -452,8 +513,15 @@ Manufacturing:
 - `resource_unavailable` for a mine in a region without the ore.
 - Starvation: `no_inputs` when the input lot is short; events fire on change only.
 - `receiveInput` error table; `inputRoom` honours capacity and recipe.
+- `inputNeed` table: durations 1, 2 and 5; `targetBatches` below and at capacity; the `fit` cap;
+  property: no schedule of starts allowed by section 2.4 consumes more than `needBatches(n)`
+  batches of input in any `n` consecutive days.
+- Recipe change with a full input store: the old inputs are liquidated (ledger and tally
+  reconcile, event carries units, proceeds and loss) and the new recipe reaches its target
+  utilisation; `recipeId: null` keeps the lots.
 - Close: operating (WIP written off, lots liquidated, asset disposed, balances reconcile) and
-  cancel (refund fraction).
+  cancel (refund fraction); liquidation proceeds never exceed
+  `goodsSalvageFraction × wholesale value`, whatever the lot's carrying value.
 - fast-check: random receive/start/complete/withdraw/close sequences keep all invariants and the
   per-product identity `produced − consumed − disposed − withdrawn === on hand`.
 - Determinism and snapshot/restore mid-run.
@@ -467,6 +535,10 @@ Retail:
 - Brand: awareness rises with stores and marketing and decays without; loyalty falls under
   stockouts and overpricing; values stay in `[0, 1]` (property over random tunables and inputs).
 - Formats: `maxLines`, group restriction, `trafficWeight` in the offer; site capacity rejection.
+- `store.set_price` for a product with no market entry in the store's market is rejected with
+  `no_demand`; a migrated line of such a product is skipped by the sales step without throwing.
+- Marketing: a company with cash for one of its two market budgets pays exactly one (the first in
+  market order) and its cash never goes negative because of marketing.
 - Delist and close: liquidation postings reconcile `1230`; cancel refund.
 - One `retailSale` entry per owner per day regardless of store count.
 - `SiteStats` month roll and 12-month trim; `siteProfit`.

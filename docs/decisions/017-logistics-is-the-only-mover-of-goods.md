@@ -21,7 +21,8 @@ ai, hr`** (schema v3). Logistics is after every holder of goods and may call
 - **Logistics is the only system that moves goods between holders or buys them from the NPC source.**
   Manufacturing transforms (it no longer buys inputs); retail sells (it no longer restocks);
   economy prices. All movement happens in phase `logistics`: arrivals, contract deliveries, one-off
-  transfer orders, standing supply rules, in that order.
+  transfer orders, standing supply rules, in that order, and then a **second arrivals pass** for
+  the shipments those steps dispatched with lead time 0.
 - **Supply rules replace restock policies.** One standing `SupplyRule` per `(destination, product)`
   with a reorder point, a target stock and an ordered source list. `store.set_restock_policy` and
   `ShelfLine.restock` are removed in schema v3; the migration converts existing policies.
@@ -38,7 +39,13 @@ ai, hr`** (schema v3). Logistics is after every holder of goods and may call
   spot purchases from rivals, NPC purchases and contract deliveries; one conservation identity
   covers all of it.
 - Same-city, same-owner flow keeps M1 timing: lead time 0 lands in the same `logistics` phase,
-  before `market`.
+  before `market`. This needs the second arrivals pass after the rules (`logistics.md` section 6
+  step 5b); with arrivals only at the start of the phase a zero-lead shipment landed a day late
+  and a migrated M1 restock policy sold every second day. The pass runs after all rules rather
+  than inside `ship`, so goods cannot pass through two holders in one day.
+- Capacity of a destination is shared by its products, so the pipeline reserves room against all
+  goods on hand and all goods in transit to it, and scales rule targets that together exceed the
+  capacity (`logistics.md` sections 5 and 6).
 - Factories need a supply rule for inputs; logistics auto-creates a default market rule so a
   factory is never starved by omission.
 - No receivables means a bankruptcy cannot propagate through unpaid invoices (ADR-024).
